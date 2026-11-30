@@ -19,13 +19,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import json
 import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from email.utils import formatdate
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from flask import Response
 
@@ -431,6 +433,57 @@ def render_feed(items: list, title: str, description: str,
     )
 
 
+# ---------------------------------------------------------------- JSON Feed 渲染
+
+
+def _rfc3339(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def render_json_feed(items: list, title: str, description: str, base_url: str,
+                     feed_url: str, fulltext: bool = True, image_url: str = "") -> str:
+    """JSON Feed 1.1，与 render_feed 共用同一份条目数据与链接/正文处理。"""
+    json_items = []
+    for item in items:
+        url = _local_link(base_url, item) or item["link"]
+        if not url:
+            continue
+        entry = {"id": item["link"] or url, "url": url}
+        # if item["link"] and item["link"] != url:
+        #     entry["external_url"] = item["link"]
+        if item["title"]:
+            entry["title"] = item["title"]
+        if item["digest"]:
+            entry["summary"] = item["digest"]
+        content = _read_content(item, base_url) if fulltext else ""
+        if content:
+            entry["content_html"] = content
+        else:
+            # 规范要求 content_html / content_text 至少有一个
+            entry["content_text"] = item["digest"]
+        if item["cover"]:
+            entry["image"] = item["cover"]
+        if item["published"]:
+            entry["date_published"] = _rfc3339(item["published"])
+        if item.get("author"):
+            entry["authors"] = [{"name": item["author"]}]
+        json_items.append(entry)
+
+    feed = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": title,
+        "home_page_url": base_url,
+        "feed_url": feed_url,
+        "description": description,
+    }
+    if image_url:
+        feed["icon"] = image_url
+        feed["favicon"] = image_url
+    feed["language"] = "zh-CN"
+    feed["items"] = json_items
+    return json.dumps(feed, ensure_ascii=False, indent=2)
+
+
 # ---------------------------------------------------------------- 对外入口
 
 
@@ -465,15 +518,16 @@ def _check_token(request, settings: dict):
 
 
 def build_feed(account: str | None, limit: int, offset: int,
-               fulltext: bool, base_url: str) -> tuple[str, str]:
-    """返回 (xml, etag)，结果按 (参数 + 文件 mtime) 缓存在进程内。"""
+               fulltext: bool, base_url: str,
+               fmt: str = "rss", feed_url: str = "") -> tuple[str, str]:
+    """返回 (body, etag)，结果按 (参数 + 输出格式 + 文件 mtime) 缓存在进程内。"""
     settings = get_settings()
     ttl = _cfg_int(settings, "rss_cache_ttl", "RSS_CACHE_TTL", DEFAULT_TTL)
     local_avatar = _cfg_bool(settings, "rss_local_avatar", "RSS_LOCAL_AVATAR", True)
     from_article = _cfg_bool(settings, "rss_avatar_from_article", "RSS_AVATAR_FROM_ARTICLE", True)
     current_mtimes = _file_mtimes()
     key = (account or "", limit, offset, bool(fulltext), base_url,
-           local_avatar, from_article, current_mtimes)
+           local_avatar, from_article, current_mtimes, fmt, feed_url)
 
     now = time.time()
     with _cache_lock:
@@ -506,8 +560,12 @@ def build_feed(account: str | None, limit: int, offset: int,
         description = "微信公众号文章订阅"
         image_url = ""
 
-    xml = render_feed(window, title, description, base_url,
-                      fulltext=fulltext, image_url=image_url)
+    if fmt == "json":
+        xml = render_json_feed(window, title, description, base_url, feed_url,
+                               fulltext=fulltext, image_url=image_url)
+    else:
+        xml = render_feed(window, title, description, base_url,
+                          fulltext=fulltext, image_url=image_url)
     etag = 'W/"%s"' % hashlib.sha1(xml.encode("utf-8")).hexdigest()[:20]
 
     with _cache_lock:
@@ -550,9 +608,17 @@ def rss_response(request, account: str | None = None) -> Response:
         offset = 0
 
     fulltext = str(request.args.get("full", "1")).lower() not in ("0", "false", "no")
+    fmt = "json" if str(request.args.get("format") or "").strip().lower() == "json" else "rss"
 
     base_url = _resolve_base_url(request, settings)
-    xml, etag = build_feed(account, limit, offset, fulltext, base_url)
+    feed_url = ""
+    if fmt == "json":
+        # 去掉 token，避免在输出中暴露访问凭据
+        query = [(k, v) for k, v in request.args.items(multi=True) if k != "token"]
+        feed_url = base_url + quote(request.path.lstrip("/"), safe="/")
+        if query:
+            feed_url += "?" + urlencode(query)
+    xml, etag = build_feed(account, limit, offset, fulltext, base_url, fmt, feed_url)
 
     ttl = _cfg_int(settings, "rss_cache_ttl", "RSS_CACHE_TTL", DEFAULT_TTL)
     mtime_ns = max(_file_mtimes()) or 0
@@ -565,4 +631,6 @@ def rss_response(request, account: str | None = None) -> Response:
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304, headers=headers)
 
+    if fmt == "json":
+        return Response(xml, content_type="application/feed+json; charset=utf-8", headers=headers)
     return Response(xml, mimetype="application/xml", headers=headers)
