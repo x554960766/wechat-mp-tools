@@ -10,6 +10,7 @@ from flask import Flask
 
 from backend import articles as articles_module
 from backend.db import (
+    _format_db_timestamp,
     get_article_list_cache,
     init_db,
     migrate_article_cache_json,
@@ -105,6 +106,14 @@ class ArticleListCacheDbTests(unittest.TestCase):
         self.assertEqual(migrate_article_cache_json(), 0)
         self.assertEqual(len(get_article_list_cache("legacy-fakeid", "")["articles"]), 2)
 
+    def test_format_db_timestamp_normalizes_for_mysql(self):
+        self.assertEqual(
+            _format_db_timestamp("2026-11-19T17:51:10+08:00", "sqlite"),
+            "2026-11-19T17:51:10+08:00",
+        )
+        mysql_ts = _format_db_timestamp("2026-11-19T17:51:10+08:00", "mysql")
+        self.assertRegex(mysql_ts, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
 
 class ArticleListCacheApiTests(unittest.TestCase):
     def setUp(self):
@@ -138,11 +147,8 @@ class ArticleListCacheApiTests(unittest.TestCase):
             "updated_at": "2026-11-19T00:00:00+08:00",
         }
 
-    def test_cache_miss_rebuilds_and_saves_all_articles(self):
-        fetch = MagicMock(side_effect=[
-            ([{"id": "1"}, {"id": "2"}], 0, 1, 1),
-            ([{"id": "3"}], 0, 0, 1),
-        ])
+    def test_cache_miss_builds_bounded_initial_batch_and_preserves_continue(self):
+        fetch = MagicMock(return_value=([{"id": "1"}, {"id": "2"}], 102, 1, 1))
         with patch.object(articles_module, "get_article_list_cache", return_value=None), \
              patch.object(articles_module, "save_article_list_cache", return_value=True) as save, \
              patch.object(articles_module, "_fetch_articles_accumulated", fetch):
@@ -153,11 +159,14 @@ class ArticleListCacheApiTests(unittest.TestCase):
         self.assertEqual([a["id"] for a in data["articles"]], ["1", "2"])
         self.assertFalse(data["cache"]["hit"])
         self.assertEqual(data["cache"]["source"], "upstream")
-        self.assertEqual(data["cache"]["cached_count"], 3)
+        self.assertEqual(data["cache"]["cached_count"], 2)
+        self.assertTrue(data["cache"]["can_continue"])
         self.assertEqual(data["can_msg_continue"], 1)
-        self.assertEqual(fetch.call_count, 2)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[2], 100)
         save.assert_called_once()
-        self.assertEqual(len(save.call_args.kwargs["articles"]), 3)
+        self.assertTrue(save.call_args.kwargs["buffer_can_continue"])
+        self.assertEqual(len(save.call_args.kwargs["articles"]), 2)
 
     def test_cache_hit_serves_slices_without_upstream_call(self):
         cache = self._cache([{"id": str(i)} for i in range(1, 4)])
@@ -262,6 +271,65 @@ class ArticleListCacheApiTests(unittest.TestCase):
         self.assertTrue(data["cache"]["stale"])
         self.assertEqual(data["cache"]["source"], "stale_cache")
         save.assert_not_called()
+
+    def test_throttled_cache_miss_skips_saving_empty_cache(self):
+        fetch = MagicMock(return_value=([], 0, 0, 1))
+        with patch.object(articles_module, "get_article_list_cache", return_value=None), \
+             patch.object(articles_module, "save_article_list_cache", return_value=True) as save, \
+             patch.object(articles_module, "_fetch_articles_accumulated", fetch), \
+             patch("backend.weread_signer.get_rate_limit_status", return_value=(True, 30)):
+            data = self.client.get("/api/articles/list/fake?begin=0&count=2").get_json()
+
+        self.assertTrue(data["throttled"])
+        self.assertEqual(data["articles"], [])
+        save.assert_not_called()
+
+    def test_throttled_extension_keeps_buffer_can_continue(self):
+        cache = self._cache([{"id": "1"}, {"id": "2"}], can_continue=True)
+        fetch = MagicMock(return_value=([], 0, 0, 1))
+        with patch.object(articles_module, "get_article_list_cache", return_value=cache), \
+             patch.object(articles_module, "save_article_list_cache", return_value=True) as save, \
+             patch.object(articles_module, "_fetch_articles_accumulated", fetch), \
+             patch("backend.weread_signer.get_rate_limit_status", return_value=(True, 25)):
+            data = self.client.get("/api/articles/list/fake?begin=2&count=2").get_json()
+
+        self.assertTrue(data["cache"]["can_continue"])
+        self.assertEqual(data["can_msg_continue"], 1)
+        save.assert_not_called()
+
+    def test_keyword_search_reuses_complete_full_cache(self):
+        full_cache = self._cache(
+            [{"id": "1", "title": "Python Tips"}, {"id": "2", "title": "Other"}],
+            can_continue=False,
+        )
+        fetch = MagicMock()
+        with patch.object(articles_module, "get_article_list_cache", side_effect=[None, full_cache]), \
+             patch.object(articles_module, "_fetch_articles_accumulated", fetch):
+            data = self.client.get("/api/articles/list/fake?begin=0&count=10&keyword=python").get_json()
+
+        self.assertEqual([a["id"] for a in data["articles"]], ["1"])
+        self.assertTrue(data["cache"]["hit"])
+        fetch.assert_not_called()
+
+    def test_accumulated_keyword_search_advances_cursor_by_raw_page(self):
+        pages = [
+            ([{"id": f"a{i}", "title": f"无关{i}"} for i in range(20)], 40, 1),
+            ([{"id": "hit", "title": "AI 大模型实战"}] + [{"id": f"b{i}", "title": f"无关{i}"} for i in range(19)], 40, 0),
+        ]
+        fetch_page = MagicMock(side_effect=pages)
+        with patch.object(articles_module, "_fetch_articles_page", fetch_page), \
+             patch("backend.articles.time.sleep"):
+            matched, _, can_continue, fetched = articles_module._fetch_articles_accumulated(
+                "fake", 0, 10, keyword="大模型"
+            )
+
+        self.assertEqual(fetched, 2)
+        self.assertEqual([a["id"] for a in matched], ["hit"])
+        self.assertEqual(can_continue, 0)
+        self.assertEqual(fetch_page.call_args_list[0].args[1], 0)
+        self.assertEqual(fetch_page.call_args_list[1].args[1], 20)
+        self.assertEqual(fetch_page.call_args_list[0].args[3], "")
+        self.assertEqual(fetch_page.call_args_list[1].args[3], "")
 
 
 if __name__ == "__main__":

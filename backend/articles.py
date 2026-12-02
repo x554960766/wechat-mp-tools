@@ -436,9 +436,9 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
         except Exception as e:
             logger.debug("[_fetch_articles_page] mp/chapters 异常: %s", e)
 
-    # ── 2. 备用通道：若推文仍为空，尝试从 article/list 补齐 (注意: MP_ 公众号在官方 APK 中无 article/list 接口，跳过以避免 499 频控) ──
+    # ── 2. 备用通道：若推文仍为空且为首页 (begin == 0)，尝试从 article/list 补齐 (注意: MP_ 公众号在官方 APK 中无 article/list 接口，跳过以避免 499 频控) ──
     from backend.waterwall import WATERWALL
-    if len(raw_items) == 0 and not book_id.startswith("MP_") and not WATERWALL.get("active"):
+    if len(raw_items) == 0 and begin == 0 and not book_id.startswith("MP_") and not WATERWALL.get("active"):
         try:
             u_alist = f"https://i.weread.qq.com/article/list?bookId={book_id}&synckey=0"
             resp_alist, h_alist, acc_alist = _do_get(u_alist)
@@ -590,23 +590,28 @@ def _fetch_articles_accumulated(
 ):
     """
     内部仍按 20 篇/页调用微信读书，聚合到调用方要求的 count 篇后返回。
-    对外 begin/count 是逻辑下标；对内 cursor 按上游实际返回条数推进。
+    对外 begin/count 是逻辑下标；对内 cursor 始终按上游未过滤返回条数推进，
+    避免 keyword 本地过滤导致游标错位或遇到空匹配页提前终止。
     """
     count = max(1, min(int(count or 100), _MAX_LIST_COUNT))
     page_size = _WEREAD_LIST_PAGE_SIZE
+    keyword_norm = (keyword or "").strip().lower()
+    scan_cap = max(_MAX_LIST_COUNT, count)
 
     articles = []
     seen = set()
     cursor = begin
     has_more = True
     pages_fetched = 0
+    upstream_scanned = 0
 
-    while len(articles) < count and has_more:
+    while len(articles) < count and has_more and upstream_scanned < scan_cap:
+        # 传空 keyword 取完整上游页，保证 len(page) 与上游 offset 一一对应
         page, _, can_continue = _fetch_articles_page(
             fakeid,
             cursor,
             page_size,
-            keyword,
+            "",
             account_name=account_name,
             from_article_id=from_article_id if pages_fetched == 0 else "",
         )
@@ -616,20 +621,25 @@ def _fetch_articles_accumulated(
             has_more = False
             break
 
+        # 必须用上游实际返回条数推进 cursor，而不是过滤/去重后的条数
+        cursor += len(page)
+        upstream_scanned += len(page)
+
         for item in page:
             key = item.get("id") or item.get("link") or item.get("title")
-            if key in seen:
+            if key and key in seen:
                 continue
-            seen.add(key)
+            if key:
+                seen.add(key)
+            if keyword_norm and keyword_norm not in (item.get("title") or "").lower():
+                continue
             articles.append(item)
             if len(articles) >= count:
                 break
 
-        # 必须用上游实际返回条数推进 cursor，而不是去重后的条数
-        cursor += len(page)
         has_more = bool(can_continue)
 
-        if has_more and len(articles) < count:
+        if has_more and len(articles) < count and upstream_scanned < scan_cap:
             time.sleep(0.3)
 
     can_msg_continue = 1 if has_more else 0
@@ -637,6 +647,27 @@ def _fetch_articles_accumulated(
     total = begin + len(articles) + (count if can_msg_continue else 0)
 
     return articles[:count], total, can_msg_continue, pages_fetched
+
+
+def _runtime_interrupted():
+    """实时检查当前是否处于频控冷却或腾讯防水墙拦截状态。"""
+    from backend.waterwall import is_waterwall_active
+    from backend.weread_signer import get_rate_limit_status
+
+    throttled_now, cooldown_left = get_rate_limit_status()
+    waterwall_active = is_waterwall_active()
+    return (throttled_now or waterwall_active), throttled_now, cooldown_left, waterwall_active
+
+
+def _filter_articles_by_keyword(articles, keyword: str):
+    """按标题关键字在本地过滤已缓存文章。"""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return list(articles or [])
+    return [
+        item for item in (articles or [])
+        if isinstance(item, dict) and kw in (item.get("title") or "").lower()
+    ]
 
 
 def _cache_article_key(item):
@@ -695,56 +726,52 @@ def _article_response(cache, page, begin, total, can_continue, *, hit, source, s
     }
 
 
-def _rebuild_article_cache(fakeid, keyword, account_name, from_article_id=""):
-    """整表重建：从 0 开始拉到上游明确没有更多为止，不设篇数上限。"""
-    all_articles = []
+def _build_initial_article_cache(
+    fakeid,
+    keyword,
+    account_name,
+    target_count: int = 100,
+    from_article_id: str = "",
+):
+    """缓存未命中时按需拉取首批文章（最多 _MAX_LIST_COUNT），避免大号首次点开整表拉穿触发风控。"""
+    fetch_count = max(100, min(int(target_count or 100), _MAX_LIST_COUNT))
+    batch, _, batch_can_continue, pages_fetched = _fetch_articles_accumulated(
+        fakeid,
+        0,
+        fetch_count,
+        keyword,
+        account_name=account_name,
+        from_article_id=from_article_id,
+    )
+    interrupted, _, _, _ = _runtime_interrupted()
+    deduped = []
     seen = set()
-    cursor = 0
-    can_continue = True
-    pages_fetched = 0
-    batches = 0
-
-    while can_continue:
-        batch, _, batch_can_continue, pages = _fetch_articles_accumulated(
-            fakeid,
-            cursor,
-            100,
-            keyword,
-            account_name=account_name,
-            from_article_id=from_article_id if batches == 0 else "",
-        )
-        batches += 1
-        pages_fetched += pages
-
-        if not batch:
-            can_continue = False
-            break
-
-        before = len(all_articles)
-        for item in batch:
-            key = _cache_article_key(item)
-            if key in seen:
-                continue
+    for item in batch or []:
+        key = _cache_article_key(item)
+        if key and key in seen:
+            continue
+        if key:
             seen.add(key)
-            all_articles.append(item)
+        deduped.append(item)
 
-        cursor += len(batch)
-        can_continue = bool(batch_can_continue)
-        if len(all_articles) == before and can_continue:
-            logger.warning(
-                "[ArticleCache] 上游重复返回同一批文章，停止整表重建 fakeid=%s keyword=%s",
-                fakeid, keyword,
-            )
-            can_continue = False
-
+    # 限流/防水墙中断时绝不能把残缺列表标记为已拉完
+    effective_can_continue = bool(batch_can_continue) or interrupted
     cache = {
-        "articles": all_articles,
-        "total": len(all_articles),
+        "articles": deduped,
+        "total": len(deduped) + (100 if effective_can_continue else 0),
         "buffer_begin": 0,
-        "buffer_can_continue": False,
+        "buffer_can_continue": effective_can_continue,
         "source": "upstream",
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+    return cache, pages_fetched, interrupted
+
+
+def _rebuild_article_cache(fakeid, keyword, account_name, from_article_id=""):
+    """兼容旧调用入口：按需建立首批缓存（单批上限 100 篇）。"""
+    cache, pages_fetched, _ = _build_initial_article_cache(
+        fakeid, keyword, account_name, target_count=100, from_article_id=from_article_id
+    )
     return cache, pages_fetched
 
 
@@ -761,7 +788,11 @@ def _extend_article_cache(fakeid, keyword, cache, account_name):
         keyword,
         account_name=account_name,
     )
+    interrupted, _, _, _ = _runtime_interrupted()
     if not batch:
+        if interrupted:
+            # 限流/验证中断时保留 buffer_can_continue，避免把已有缓存永久截断
+            return dict(cache or {})
         updated = dict(cache or {})
         updated["buffer_can_continue"] = False
         save_article_list_cache(
@@ -784,11 +815,12 @@ def _extend_article_cache(fakeid, keyword, cache, account_name):
         seen.add(key)
         all_articles.append(item)
 
+    effective_can_continue = bool(can_continue) or interrupted
     updated = dict(cache or {})
     updated.update({
         "articles": all_articles,
-        "total": buffer_begin + len(all_articles) + (100 if can_continue else 0),
-        "buffer_can_continue": bool(can_continue),
+        "total": buffer_begin + len(all_articles) + (100 if effective_can_continue else 0),
+        "buffer_can_continue": effective_can_continue,
         "source": "upstream",
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     })
@@ -799,7 +831,7 @@ def _extend_article_cache(fakeid, keyword, cache, account_name):
         account_name=updated.get("account_name", ""),
         total=int(updated["total"]),
         buffer_begin=buffer_begin,
-        buffer_can_continue=bool(can_continue),
+        buffer_can_continue=effective_can_continue,
         source="upstream",
     )
     return updated
@@ -867,9 +899,12 @@ def _refresh_article_cache(fakeid, keyword, cache, account_name, from_article_id
             seen.add(key)
         merged.append(item)
 
+    interrupted, _, _, _ = _runtime_interrupted()
     previous_can_continue = bool((cache or {}).get("buffer_can_continue"))
     if found_existing:
         final_can_continue = previous_can_continue
+    elif interrupted:
+        final_can_continue = previous_can_continue or bool(db_articles)
     else:
         final_can_continue = bool(upstream_can_continue and scanned >= _ARTICLE_CACHE_REFRESH_MAX_SCAN)
 
@@ -911,13 +946,10 @@ def get_articles(fakeid):
     )
 
     try:
-        from backend.waterwall import is_waterwall_active, waterwall_snapshot
-        from backend.weread_signer import get_rate_limit_status
-
-        throttled_now, cooldown_left = get_rate_limit_status()
-        waterwall_active = is_waterwall_active()
+        from backend.waterwall import waterwall_snapshot
 
         def _with_runtime_status(data):
+            _, throttled_now, cooldown_left, waterwall_active = _runtime_interrupted()
             if throttled_now and not data.get("articles"):
                 data.update({
                     "throttled": True,
@@ -932,21 +964,48 @@ def get_articles(fakeid):
 
         cache = get_article_list_cache(fakeid, keyword)
 
+        # 若带 keyword 搜索但当前还没有该关键词缓存，先尝试直接过滤已完整的全量缓存（零上游请求）
+        if keyword and not refresh and not cache:
+            full_cache = get_article_list_cache(fakeid, "")
+            if full_cache and not full_cache.get("buffer_can_continue"):
+                filtered = _filter_articles_by_keyword(full_cache.get("articles"), keyword)
+                local_cache = {
+                    "articles": filtered,
+                    "total": len(filtered),
+                    "buffer_begin": 0,
+                    "buffer_can_continue": False,
+                    "source": full_cache.get("source") or "db_cache",
+                    "updated_at": full_cache.get("updated_at") or "",
+                }
+                page, total_count, can_continue = _cache_slice(local_cache, begin, count)
+                res_data = _article_response(
+                    local_cache, page, begin, total_count, can_continue,
+                    hit=True, source=local_cache["source"],
+                )
+                return jsonify(_with_runtime_status(res_data))
+
         if refresh:
             refreshed_count = 0
             stopped_at_existing = False
             saved_by_refresh = False
+            interrupted = False
             if cache and cache.get("articles"):
                 cache, pages_fetched, refreshed_count, stopped_at_existing = _refresh_article_cache(
                     fakeid, keyword, cache, account_name, from_article_id=from_article_id
                 )
                 saved_by_refresh = True
             else:
-                cache, pages_fetched = _rebuild_article_cache(
-                    fakeid, keyword, account_name, from_article_id=from_article_id
+                cache, pages_fetched, interrupted = _build_initial_article_cache(
+                    fakeid, keyword, account_name, target_count=begin + count, from_article_id=from_article_id
                 )
 
-            if not saved_by_refresh and not (throttled_now and not cache.get("articles")):
+            # 关键词缓存仅在未截断且无分页错位风险时落库；被限流且零结果时不写空缓存
+            should_save = (
+                not saved_by_refresh
+                and not (interrupted and not cache.get("articles"))
+                and (not keyword or not cache.get("buffer_can_continue"))
+            )
+            if should_save:
                 save_article_list_cache(
                     fakeid,
                     keyword,
@@ -974,7 +1033,7 @@ def get_articles(fakeid):
 
         if cache:
             cached_end = int(cache.get("buffer_begin") or 0) + len(cache.get("articles") or [])
-            if begin + count > cached_end and cache.get("buffer_can_continue"):
+            if not keyword and begin + count > cached_end and cache.get("buffer_can_continue"):
                 try:
                     cache = _extend_article_cache(fakeid, keyword, cache, account_name)
                 except Exception as ext_e:
@@ -992,11 +1051,15 @@ def get_articles(fakeid):
             )
             return jsonify(_with_runtime_status(res_data))
 
-        # 未命中缓存且未要求刷新：整表重建
-        cache, pages_fetched = _rebuild_article_cache(
-            fakeid, keyword, account_name, from_article_id=from_article_id
+        # 未命中缓存且未要求刷新：按需拉取首批，避免大号首次点击整表重建
+        cache, pages_fetched, interrupted = _build_initial_article_cache(
+            fakeid, keyword, account_name, target_count=begin + count, from_article_id=from_article_id
         )
-        if not (throttled_now and not cache.get("articles")):
+        should_save = (
+            not (interrupted and not cache.get("articles"))
+            and (not keyword or not cache.get("buffer_can_continue"))
+        )
+        if should_save:
             save_article_list_cache(
                 fakeid,
                 keyword,
@@ -1013,7 +1076,7 @@ def get_articles(fakeid):
             cache, page, begin, total_count, can_continue, hit=False, source="upstream"
         )
         print(
-            f"[Articles API] Rebuilt cache with {pages_fetched} upstream pages in {time.time() - t_start:.2f}s, "
+            f"[Articles API] Built initial cache with {pages_fetched} upstream pages in {time.time() - t_start:.2f}s, "
             f"cached={len(cache.get('articles') or [])}, returned={len(page)}",
             flush=True,
         )

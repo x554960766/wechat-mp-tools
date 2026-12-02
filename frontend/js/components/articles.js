@@ -207,6 +207,7 @@ const ArticlesPage = {
     async selectAccount(fakeid, name) {
         this.currentFakeid = fakeid;
         this.currentName = name;
+        this._forceRefresh = false;
         this.resetListState();
         this.selectionMode = 'single';
         this.keyword = '';
@@ -599,6 +600,7 @@ const ArticlesPage = {
     searchArticles() {
         const input = document.getElementById('search-article-input');
         this.keyword = input?.value.trim() || '';
+        this._forceRefresh = false;
         this.resetListState();
         this.loadArticles();
     },
@@ -606,6 +608,7 @@ const ArticlesPage = {
     clearSearch() {
         document.getElementById('search-article-input').value = '';
         this.keyword = '';
+        this._forceRefresh = false;
         const startDateEl = document.getElementById('article-start-date');
         const endDateEl = document.getElementById('article-end-date');
         if (startDateEl) startDateEl.value = '';

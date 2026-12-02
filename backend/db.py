@@ -315,6 +315,22 @@ def get_article_list_cache(fakeid: str, keyword: str = "") -> Optional[Dict[str,
         return None
 
 
+def _format_db_timestamp(value: str, driver: str) -> str:
+    """将缓存时间统一成对应数据库可接受的格式（MySQL TIMESTAMP 不接受带 T/+08:00 的 ISO 串）。"""
+    raw = (value or "").strip()
+    if driver != "mysql":
+        return raw or datetime.now().astimezone().isoformat(timespec="seconds")
+    if not raw:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def save_article_list_cache(
     fakeid: str,
     keyword: str,
@@ -327,17 +343,19 @@ def save_article_list_cache(
     source: str = "upstream",
     updated_at: str = "",
 ) -> bool:
-    """保存/整表替换文章列表缓存，保留原 created_at。"""
+    """保存/整表替换文章列表缓存。"""
     if not fakeid or not isinstance(articles, list):
         return False
     keyword = keyword or ""
     cache_key = f"{fakeid}\x1f{keyword}"
-    updated_at = updated_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    raw_updated_at = updated_at or datetime.now().astimezone().isoformat(timespec="seconds")
     payload = json.dumps(articles, ensure_ascii=False, separators=(",", ":"))
+    conn = None
     try:
         conn, driver = get_connection()
         cur = conn.cursor()
         placeholder = "%s" if driver == "mysql" else "?"
+        db_updated_at = _format_db_timestamp(raw_updated_at, driver)
         params = (
             cache_key,
             fakeid,
@@ -348,7 +366,7 @@ def save_article_list_cache(
             int(buffer_begin or 0),
             1 if buffer_can_continue else 0,
             source or "upstream",
-            updated_at,
+            db_updated_at,
         )
         verb = "INSERT OR REPLACE" if driver == "sqlite" else "REPLACE INTO"
         cur.execute(
@@ -361,11 +379,13 @@ def save_article_list_cache(
             params,
         )
         conn.commit()
-        conn.close()
         return True
     except Exception as e:
         logger.debug(f"[DB] 写入文章列表缓存失败: {e}")
         return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def migrate_article_cache_json() -> int:
