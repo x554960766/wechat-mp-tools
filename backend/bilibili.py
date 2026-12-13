@@ -12,6 +12,8 @@ from flask import Blueprint, jsonify, request
 import requests
 import xml.etree.ElementTree as ET
 
+from backend.media_output import (media_stem, write_caption, allocate_media_path, media_item_lock,
+                                  media_folders_enabled, finish_media, known_media_paths)
 from backend.config import (
     DATA_DIR, get_settings, get_proxy_config, get_proxy_url,
     get_proxies_dict, report_proxy_status, load_json, save_json
@@ -427,7 +429,8 @@ class BilibiliClient:
                 "id": str(item.get("id", "")),
                 "title": f"{item.get('title', '')} {item.get('long_title', '')}".strip() or f"第{idx+1}话",
                 "bvid": item.get("bvid", ""),
-                "cid": str(item.get("cid", ""))
+                "cid": str(item.get("cid", "")),
+                "published": item.get("pub_time") or item.get("pubdate")
             })
             
         return {
@@ -644,8 +647,14 @@ class BilibiliClient:
 
 def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, target_dir: Path = BILI_DIR,
                         is_bangumi: bool = False, cid: str = None, p_title: str = None, bangumi_title: str = None,
-                        quality: str = None) -> dict:
-    """Download details, streams, danmakus, subtitles and merges them with FFmpeg"""
+                        quality: str = None, published=None, use_folders=None) -> dict:
+    with media_item_lock(target_dir, "bilibili", f"{bvid}:P{page_num}"):
+        return _download_video_item_locked(client, bvid, page_num, target_dir, is_bangumi, cid,
+                                           p_title, bangumi_title, quality, published, use_folders)
+
+
+def _download_video_item_locked(client, bvid, page_num, target_dir, is_bangumi, cid, p_title,
+                                bangumi_title, quality, published, use_folders):
     # 1. Fetch details
     if is_bangumi:
         title = bangumi_title or "番剧视频"
@@ -654,12 +663,11 @@ def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, ta
         p_title = p_title or f"第{page_num}话"
         pages = []
         clean_title = clean_filename(title)
-        video_folder = target_dir / up_name / f"{clean_title}_{bvid}"
-        video_folder.mkdir(parents=True, exist_ok=True)
         full_title = f"{clean_title}_{clean_filename(p_title)}"
     else:
         detail = client.get_video_detail("bvid", bvid)
         title = detail.get("title", "未命名视频")
+        published = detail.get("pubdate")
         up_name = clean_filename(detail.get("owner", {}).get("name", "未知UP主"))
         
         pages = detail.get("pages", [])
@@ -675,8 +683,6 @@ def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, ta
         
         # Format folder structure: bilibili_downloads/<UP主>/<视频标题>_BVxxx/
         clean_title = clean_filename(title)
-        video_folder = target_dir / up_name / f"{clean_title}_{bvid}"
-        video_folder.mkdir(parents=True, exist_ok=True)
         
         # Save final file filename
         if len(pages) > 1:
@@ -685,18 +691,22 @@ def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, ta
         else:
             full_title = clean_title
         
-    final_output_path = video_folder / f"{full_title}.mp4"
-    
-    # Skip if already exists
-    if final_output_path.exists():
-        _add_log(f"视频已存在，跳过下载: {full_title}")
-        return {
-            "title": full_title,
-            "path": str(final_output_path),
-            "size": final_output_path.stat().st_size,
-            "skipped": True
-        }
-        
+    identity = f"{bvid}:P{page_num}"
+    legacy_outputs = [target_dir / up_name / f"{clean_title}_{bvid}" / f"{full_title}.mp4",
+                      target_dir / up_name / f"{media_stem(f'{bvid}_P{page_num:02d}', full_title)}.mp4"]
+    completed = known_media_paths(target_dir, "bilibili", identity, completed=True)
+    existing = next((p for p in completed + legacy_outputs if p.is_file() and p.stat().st_size > 0), None)
+    if existing:
+        _add_log(f"视频已存在，跳过下载: {existing.name}")
+        return {"title": full_title, "path": str(existing), "size": existing.stat().st_size, "skipped": True}
+    final_output_path = allocate_media_path(target_dir, "bilibili", identity, up_name, published,
+                                           title + ("，" + str(p_title) if p_title and len(pages) > 1 else ""),
+                                           part=page_num if len(pages) > 1 or is_bangumi else None,
+                                           use_folders=use_folders)
+    video_folder = final_output_path.parent
+    reserved_path = final_output_path
+    full_title = final_output_path.stem
+
     # Get settings configurations (override with parameter if provided)
     settings = get_settings()
     selected_quality = quality or settings.get("bili_video_quality") or "1080p"
@@ -709,8 +719,8 @@ def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, ta
     elif selected_quality == "360p":
         qn = 16
         
-    download_danmaku = settings.get("bili_download_danmaku", True)
-    download_subtitle = settings.get("bili_download_subtitle", True)
+    download_danmaku = settings.get("media_bili_danmaku") is True
+    download_subtitle = settings.get("media_bili_subtitle") is True
     
     # 2. Get stream URLs
     _add_log(f"获取 {full_title} DASH 媒体流 URL中...")
@@ -781,6 +791,7 @@ def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, ta
             _add_log("未成功合并音频，保留纯视频轨。")
         elif temp_audio_m4s.exists():
             temp_audio_m4s.rename(final_output_path.with_suffix(".m4a"))
+            final_output_path.unlink(missing_ok=True)
             _add_log("未成功下载视频，保留纯音频轨。")
             final_output_path = final_output_path.with_suffix(".m4a")
 
@@ -829,21 +840,29 @@ def download_video_item(client: BilibiliClient, bvid: str, page_num: int = 1, ta
         except Exception as e:
             _add_log(f"获取字幕异常: {e}")
             
-    # 7. Save poster image
-    try:
-        pic_url = detail.get("pic") if not is_bangumi else None
-        if pic_url:
-            if pic_url.startswith("//"):
-                pic_url = "https:" + pic_url
-            pic_resp = client.session.get(pic_url, timeout=10)
-            if pic_resp.status_code == 200:
-                poster_path = final_output_path.parent / f"{final_output_path.stem}-poster.jpg"
-                with open(poster_path, "wb") as f:
-                    f.write(pic_resp.content)
-    except Exception as e:
-        pass
-        
-    size_bytes = final_output_path.stat().st_size if final_output_path.exists() else (video_size + audio_size)
+    # 7. Save poster image (optional, off by default to keep downloads media-only)
+    if settings.get("media_bili_poster") is True:
+        try:
+            pic_url = detail.get("pic") if not is_bangumi else None
+            if pic_url:
+                if pic_url.startswith("//"):
+                    pic_url = "https:" + pic_url
+                pic_resp = client.session.get(pic_url, timeout=10)
+                if pic_resp.status_code == 200:
+                    poster_path = final_output_path.parent / f"{final_output_path.stem}-poster.jpg"
+                    with open(poster_path, "wb") as f:
+                        f.write(pic_resp.content)
+        except Exception:
+            pass
+
+    # Default sidecars are not part of a video download unless enabled.
+    write_caption(final_output_path.with_suffix(".txt"), title + "\n\n" + (detail.get("desc", "") if not is_bangumi else str(p_title or "")))
+
+    size_bytes = final_output_path.stat().st_size if final_output_path.exists() else 0
+    if size_bytes <= 0:
+        final_output_path.unlink(missing_ok=True)
+        raise Exception("未生成有效媒体文件")
+    finish_media(target_dir, "bilibili", identity, final_output_path, previous_path=reserved_path)
     add_history_item(full_title, "video", final_output_path, size_bytes, bvid)
     
     return {
@@ -860,6 +879,7 @@ def _run_batch_download_thread(items: list, target_dir: Path, quality: str = Non
     _reset_task_state(len(items))
     
     client = BilibiliClient()
+    use_folders = media_folders_enabled()
     
     downloaded = 0
     failed = 0
@@ -884,7 +904,7 @@ def _run_batch_download_thread(items: list, target_dir: Path, quality: str = Non
         try:
             res = download_video_item(client, bvid, page_num, target_dir,
                                       is_bangumi=is_bangumi, cid=cid, p_title=p_title, bangumi_title=bangumi_title,
-                                      quality=quality)
+                                      quality=quality, published=item.get("published"), use_folders=use_folders)
             downloaded += 1
             _set_task_state(downloaded_count=downloaded)
             # Sleep to prevent rate limit
@@ -943,7 +963,8 @@ def detect_url():
                     "bvid": item["bvid"],
                     "cid": item["cid"],
                     "is_bangumi": True,
-                    "bangumi_title": res["title"]
+                    "bangumi_title": res["title"],
+                    "published": item.get("published")
                 })
                 
             return jsonify({
@@ -1306,14 +1327,23 @@ def delete_history_item(index):
             path = Path(path_str)
             if path.exists():
                 if path.is_file():
-                    # Delete video file, along with poster, subtitles, danmakus in the same folder
+                    # Delete video file, along with exact sidecars (poster, subtitles, danmakus, caption)
                     folder = path.parent
+                    stem = path.stem
                     path.unlink()
-                    for f in folder.glob(f"{path.stem}*"):
-                        f.unlink()
-                    # Also try deleting directory if it is empty
+                    for candidate in list(folder.iterdir()):
+                        if not candidate.is_file():
+                            continue
+                        name = candidate.name
+                        if (name in (f"{stem}.ass", f"{stem}.txt", f"{stem}-poster.jpg")
+                                or (name.startswith(f"{stem}.") and name.endswith(".srt"))):
+                            candidate.unlink(missing_ok=True)
+                    # Only remove empty author/subfolders inside BILI_DIR, never BILI_DIR itself
                     try:
-                        folder.rmdir()
+                        resolved_folder = folder.resolve()
+                        resolved_root = BILI_DIR.resolve()
+                        if resolved_folder != resolved_root and resolved_folder.is_relative_to(resolved_root):
+                            folder.rmdir()
                     except Exception:
                         pass
                 elif path.is_dir():

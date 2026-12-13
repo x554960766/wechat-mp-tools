@@ -225,6 +225,31 @@ class TestBackendPersistenceAndRoutes(unittest.TestCase):
                     err_txt = resp_cache.get_json()["error"]
                     self.assertTrue("沙盒" in err_txt or "无法完全删除" in err_txt)
 
+                class _DummyThread:
+                    def __init__(self, target=None, daemon=None):
+                        self._alive = False
+                    def start(self):
+                        self._alive = True
+                    def is_alive(self):
+                        return self._alive
+
+                orig_task = dict(ch._cookie_task)
+                orig_thread = ch._cookie_thread
+                orig_started = ch._cookie_task_started_at
+                try:
+                    ch._cookie_task = {"status": "idle", "cookie": None, "error": None}
+                    ch._cookie_thread = None
+                    ch._cookie_task_started_at = 0.0
+                    with mock.patch.object(ch.threading, "Thread", _DummyThread):
+                        resp_cookie = client.post("/api/channels/start_cookie_acquisition", json={})
+                        self.assertEqual(resp_cookie.status_code, 200)
+                        self.assertIn("message", resp_cookie.get_json())
+                        self.assertEqual(ch._cookie_task["status"], "running")
+                finally:
+                    ch._cookie_task = orig_task
+                    ch._cookie_thread = orig_thread
+                    ch._cookie_task_started_at = orig_started
+
     def test_windows_simple_cache_eviction_and_dynamic_flask_url(self):
         import backend.channels as ch
         from backend.mitm_proxy import ChannelsAddon
@@ -632,6 +657,118 @@ setTimeout(() => {
         res = subprocess.run([node, "-e", liteapp_harness], cwd=str(PROJECT_ROOT), capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("LITEAPP_RUNTIME_OK", res.stdout)
+
+
+class TestChannelsCookieAcquisitionRoute(unittest.TestCase):
+    def setUp(self):
+        from backend import channels
+        self.channels = channels
+        self.app = Flask(__name__)
+        self.app.register_blueprint(channels.channels_bp)
+        self.client = self.app.test_client()
+        self._orig_task = dict(channels._cookie_task)
+        self._orig_thread = channels._cookie_thread
+        self._orig_started = channels._cookie_task_started_at
+
+    def tearDown(self):
+        self.channels._cookie_task = self._orig_task
+        self.channels._cookie_thread = self._orig_thread
+        self.channels._cookie_task_started_at = self._orig_started
+
+    def test_start_cookie_acquisition_no_unbound_local_error(self):
+        self.channels._cookie_task = {"status": "idle", "cookie": None, "error": None}
+        self.channels._cookie_thread = None
+        self.channels._cookie_task_started_at = 0.0
+
+        fake_thread = mock.MagicMock()
+        fake_thread.is_alive.return_value = True
+        with mock.patch("backend.channels.threading.Thread", return_value=fake_thread) as thread_cls:
+            resp = self.client.post("/api/channels/start_cookie_acquisition")
+            self.assertEqual(resp.status_code, 200)
+            thread_cls.assert_called_once()
+            fake_thread.start.assert_called_once()
+
+            status_resp = self.client.get("/api/channels/cookie_acquisition_status")
+            self.assertEqual(status_resp.status_code, 200)
+            self.assertEqual(status_resp.get_json()["status"], "running")
+
+            # 第二次调用检测到任务仍在运行且未超时时直接复用，不重复拉起线程
+            resp2 = self.client.post("/api/channels/start_cookie_acquisition")
+            self.assertEqual(resp2.status_code, 200)
+            self.assertIn("已在运行中", resp2.get_json()["message"])
+            thread_cls.assert_called_once()
+
+
+class TestWindowsCertInstallAndProxyGuidance(unittest.TestCase):
+    def setUp(self):
+        from backend import channels
+        self.app = Flask(__name__)
+        self.app.register_blueprint(channels.channels_bp)
+        self.client = self.app.test_client()
+
+    def test_windows_admin_fast_path_uses_local_machine_store(self):
+        import backend.mitm_proxy as mp
+        with mock.patch.object(mp.sys, "platform", "win32"), \
+             mock.patch.object(mp, "_is_windows_admin", return_value=True), \
+             mock.patch.object(mp, "check_cert_trusted", side_effect=[False, True]), \
+             mock.patch.object(mp.subprocess, "run", return_value=mock.MagicMock(returncode=0)) as run_mock:
+            ok = mp.install_system_cert(Path(r"C:\data\ca.crt"))
+            self.assertTrue(ok)
+            cmd = run_mock.call_args[0][0]
+            self.assertIn("-addstore", cmd)
+            self.assertNotIn("-user", cmd)
+            self.assertEqual(mp.get_last_cert_install_error(), "")
+
+    def test_windows_timeout_records_guidance_and_skips_powershell(self):
+        import subprocess as sp
+        import backend.mitm_proxy as mp
+        with mock.patch.object(mp.sys, "platform", "win32"), \
+             mock.patch.object(mp, "_is_windows_admin", return_value=False), \
+             mock.patch.object(mp, "check_cert_trusted", return_value=False), \
+             mock.patch.object(mp.subprocess, "run", side_effect=sp.TimeoutExpired("certutil", 45)) as run_mock:
+            ok = mp.install_system_cert(Path("/tmp/ca.crt"))
+            self.assertFalse(ok)
+            self.assertEqual(run_mock.call_count, 1)
+            err = mp.get_last_cert_install_error()
+            self.assertIn("超时", err)
+            self.assertIn("ca.crt", err)
+
+    def test_windows_non_timeout_failure_falls_back_to_powershell(self):
+        import backend.mitm_proxy as mp
+        with mock.patch.object(mp.sys, "platform", "win32"), \
+             mock.patch.object(mp, "_is_windows_admin", return_value=False), \
+             mock.patch.object(mp, "check_cert_trusted", side_effect=[False, False, True]), \
+             mock.patch.object(mp.subprocess, "run", side_effect=[mock.MagicMock(returncode=1), mock.MagicMock(returncode=0)]) as run_mock:
+            ok = mp.install_system_cert(Path("/tmp/ca.crt"))
+            self.assertTrue(ok)
+            self.assertEqual(run_mock.call_count, 2)
+            ps_cmd = run_mock.call_args_list[1][0][0]
+            ps_env = run_mock.call_args_list[1][1]["env"]
+            self.assertIn("Import-Certificate", " ".join(ps_cmd))
+            self.assertEqual(ps_env["WMT_CA_CERT"], str(Path("/tmp/ca.crt")))
+
+    def test_proxy_install_cert_and_start_surface_manual_guidance(self):
+        import backend.mitm_proxy as mp
+        fake_mgr = mock.MagicMock()
+        fake_mgr.start.return_value = True
+        with mock.patch.object(mp, "ensure_ca_certificates", return_value=(Path("/tmp/ca.key"), Path("/tmp/ca.crt"))), \
+             mock.patch.object(mp, "install_system_cert", return_value=False), \
+             mock.patch.object(mp, "get_last_cert_install_error", return_value="Windows 证书弹窗超时，请手动安装 ca.crt"), \
+             mock.patch.object(mp, "check_cert_trusted", return_value=False), \
+             mock.patch.object(mp.ProxyManager, "get_instance", return_value=fake_mgr):
+            resp = self.client.post("/api/channels/proxy/install-cert")
+            self.assertEqual(resp.status_code, 500)
+            data = resp.get_json()
+            self.assertEqual(data["cert_path"], str(Path("/tmp/ca.crt")))
+            self.assertEqual(data["download_url"], "/api/channels/proxy/download-cert")
+            self.assertIn("超时", data["error"])
+
+            start_resp = self.client.post("/api/channels/proxy/start")
+            self.assertEqual(start_resp.status_code, 200)
+            sdata = start_resp.get_json()
+            self.assertFalse(sdata["cert_installed"])
+            self.assertIn("超时", sdata["warning"])
+            self.assertEqual(sdata["download_url"], "/api/channels/proxy/download-cert")
 
 
 if __name__ == "__main__":

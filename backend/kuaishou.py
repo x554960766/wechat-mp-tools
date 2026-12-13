@@ -25,6 +25,8 @@ from flask import Blueprint, jsonify, request
 
 import requests as http_requests
 
+from backend.media_output import snapshot_media_layout
+from backend.media_output import allocate_media_path, write_caption, media_item_lock, finish_media
 from backend.config import (
     DATA_DIR, get_settings, get_proxies_dict, report_proxy_status,
     load_json, save_json,
@@ -743,6 +745,8 @@ class KuaishouClient:
             "title": title,
             "urls": urls,
             "photo_id": photo_id,
+            "published": work.get("timestamp") or work.get("createTime") or work.get("create_time") or photo.get("timestamp") or photo.get("createTime") or photo.get("create_time"),
+            "description": caption,
             "nickname": clean_filename(nickname),
             "author": clean_filename(nickname),
             "avatar": avatar,
@@ -829,6 +833,11 @@ def download_file(url: str, save_path: Path) -> int:
 
 
 def download_media(media_info: dict, target_dir: Path) -> dict:
+    with media_item_lock(target_dir, "kuaishou", media_info["photo_id"]):
+        return _download_media_locked(media_info, target_dir)
+
+
+def _download_media_locked(media_info, target_dir):
     """根据解析的媒体信息执行下载"""
     photo_id = media_info["photo_id"]
     title = media_info["title"]
@@ -839,20 +848,19 @@ def download_media(media_info: dict, target_dir: Path) -> dict:
     if not urls:
         raise Exception("无法获取资源下载链接")
 
-    title_with_id = f"{photo_id}_{title}"
     total_bytes = 0
-
-    user_dir = target_dir / nickname
-    user_dir.mkdir(parents=True, exist_ok=True)
+    destination = allocate_media_path(target_dir, "kuaishou", photo_id, nickname,
+                                     media_info.get("published"), media_info.get("description") or title,
+                                     album=item_type != "video")
 
     if item_type == "video":
-        save_file = user_dir / f"{title_with_id}.mp4"
+        save_file = destination
         _add_log(f"🎬 正在下载无水印视频: {save_file.name}")
         total_bytes = download_file(urls[0], save_file)
         _add_log(f"✅ 视频下载完成! 大小: {total_bytes / (1024 * 1024):.2f} MB")
         add_history_item(title, "视频", save_file, total_bytes, author=nickname)
     else:
-        folder_path = user_dir / title_with_id
+        folder_path = destination
         folder_path.mkdir(parents=True, exist_ok=True)
         _add_log(f"📸 正在下载图集 (共 {len(urls)} 张) 到目录: {folder_path.name}")
         for idx, img_url in enumerate(urls, 1):
@@ -860,6 +868,10 @@ def download_media(media_info: dict, target_dir: Path) -> dict:
             total_bytes += download_file(img_url, save_file)
         _add_log(f"✅ 图集全部下载完成! 总大小: {total_bytes / (1024 * 1024):.2f} MB")
         add_history_item(title, "图文", folder_path, total_bytes, author=nickname)
+
+    finish_media(target_dir, "kuaishou", photo_id, destination)
+    caption_path = save_file.with_suffix(".txt") if item_type == "video" else folder_path / "文案.txt"
+    write_caption(caption_path, media_info.get("description") or media_info.get("desc") or title)
 
     return {
         "id": photo_id,
@@ -872,6 +884,7 @@ def download_media(media_info: dict, target_dir: Path) -> dict:
 
 # ── 后台批处理执行器 ──────────────────────────────────────
 
+@snapshot_media_layout
 def _download_media_items(media_infos: list, target_dir: Path):
     """后台下载一批已解析的 media_info；复用全局进度/取消状态。"""
     total = len(media_infos)

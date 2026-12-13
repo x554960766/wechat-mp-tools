@@ -311,6 +311,8 @@ if __name__ == '__main__':
         import webview
 
         # 创建桌面端原生容器窗口
+        from backend.desktop_clipboard import DesktopClipboard
+        clipboard_bridge = DesktopClipboard(f'http://127.0.0.1:{port}')
         window = webview.create_window(
             title='微信公众号文章下载管理工具',
             url=f'http://127.0.0.1:{port}/',
@@ -319,7 +321,9 @@ if __name__ == '__main__':
             resizable=True,
             text_select=True,
             zoomable=True,
+            js_api=clipboard_bridge,
         )
+        clipboard_bridge._window = window
 
         # 监听关闭事件以完整关闭后台服务
         window.events.closing += on_closing

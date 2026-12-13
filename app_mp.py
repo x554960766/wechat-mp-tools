@@ -15,6 +15,7 @@
 """
 
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
@@ -24,6 +25,12 @@ from flask import Flask, jsonify, send_from_directory
 from backend.runtime import configure_runtime, resource_dir
 
 configure_runtime()
+
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+    )
 
 from flask_cors import CORS
 

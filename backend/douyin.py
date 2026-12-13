@@ -16,13 +16,17 @@ import time
 import random
 import string
 import threading
+import subprocess
 import urllib.parse
 from pathlib import Path
 from typing import Any
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, g
 
 import requests as http_requests
 
+from backend.media_output import snapshot_media_layout
+from backend.media_output import (media_stem, media_text_enabled, write_caption, media_folders_enabled,
+                                  media_directory, allocate_media_path, media_item_lock, finish_media, known_media_paths)
 from backend.config import (
     DATA_DIR, get_settings, get_proxy_config, get_proxy_url,
     get_proxies_dict, report_proxy_status, load_json, save_json
@@ -75,9 +79,19 @@ _task_state = {
 }
 _task_lock = threading.Lock()
 _task_cancel_event = threading.Event()  # 取消标志
+_task_local = threading.local()
+_download_activity_lock = threading.RLock()
+_history_lock = threading.RLock()
+_browser_api_lock = threading.Lock()
+_queue_instance = None
+_queue_init_lock = threading.Lock()
 
 
 def _add_log(message: str):
+    local_logger = getattr(_task_local, "logger", None)
+    if local_logger:
+        local_logger(message)
+        return
     with _task_lock:
         timestamp = time.strftime("%H:%M:%S")
         _task_state["logs"].append(f"[{timestamp}] {message}")
@@ -165,7 +179,12 @@ def generate_verify_fp() -> str:
     return f"verify_0{random_str}"
 
 
-def add_history_item(title: str, item_type: str, file_path: str, size_bytes: int, source: str = ""):
+def _save_douyin_history(history):
+    from backend.douyin_queue import atomic_json
+    atomic_json(HISTORY_FILE, history)
+
+
+def add_history_item(title: str, item_type: str, file_path: str, size_bytes: int, source: str = "", aweme_id: str = ""):
     """保存下载记录到历史记录文件"""
     # 提取来源（优先使用传入的 source，否则从下载目录下的第一级子目录名提取）
     path_str = str(file_path)
@@ -178,16 +197,30 @@ def add_history_item(title: str, item_type: str, file_path: str, size_bytes: int
             if parts:
                 source = parts[0]
 
-    history = load_json(HISTORY_FILE, [])
-    history.insert(0, {
-        "title": title,
-        "type": item_type,
-        "path": str(file_path),
-        "source": source,
-        "size": f"{size_bytes / (1024 * 1024):.2f} MB" if size_bytes else "未知",
-        "time": time.strftime("%Y-%m-%d %H:%M:%S")
-    })
-    save_json(HISTORY_FILE, history[:150])
+    with _history_lock:
+        history = load_json(HISTORY_FILE, [])
+        record = {
+            "title": title,
+            "type": item_type,
+            "path": str(file_path),
+            "source": source,
+            "size": f"{size_bytes / (1024 * 1024):.2f} MB" if size_bytes else "未知",
+            "time": time.strftime("%Y-%m-%d %H:%M:%S")
+        }
+        from backend.douyin_locations import history_post_id, remember_location
+        record["aweme_id"] = aweme_id or history_post_id(record) or ""
+        # Keep the durable lookup even after the visible history's 150-item cap.
+        remember_location(HISTORY_FILE.with_name("douyin_download_locations.json"), DOUYIN_DIR, record)
+        history.insert(0, record)
+        _save_douyin_history(history[:150])
+
+
+def _download_locations(post_ids):
+    from backend.douyin_locations import lookup_locations
+    with _history_lock:
+        history = load_json(HISTORY_FILE, [])
+        return lookup_locations(post_ids, history if isinstance(history, list) else [], DOUYIN_DIR,
+                                HISTORY_FILE.with_name("douyin_download_locations.json"))
 
 
 # ── 断点续传进度记录 ──────────────────────────────────────
@@ -686,6 +719,10 @@ class DouyinClient:
                 browser.close()
 
     def _fetch_via_browser(self, endpoint: str, method: str = "GET", params: dict = None, body: dict = None, referer: str = "") -> dict:
+        with _browser_api_lock:
+            return self._fetch_via_browser_impl(endpoint, method, params, body, referer)
+
+    def _fetch_via_browser_impl(self, endpoint: str, method: str = "GET", params: dict = None, body: dict = None, referer: str = "") -> dict:
         """通过后台无头浏览器在已授权的上下文中执行 fetch 请求，以绕过 Argus/uifid 等高级风控拦截"""
         from playwright.sync_api import sync_playwright
         from backend.runtime import launch_chromium
@@ -1619,8 +1656,14 @@ class DouyinClient:
             msg = data.get("status_msg", data.get("error", "未知错误"))
             raise Exception(f"获取用户作品列表失败: {msg}")
 
-        aweme_list = data.get("aweme_list") or []
-        has_more = data.get("has_more", 0)
+        if "aweme_list" not in data or not isinstance(data["aweme_list"], list) or "has_more" not in data:
+            from backend.douyin_rules import RuleError
+            raise RuleError("主页接口缺少作品列表或分页结束标记，无法确认完整范围")
+        aweme_list = data["aweme_list"]
+        has_more = data["has_more"]
+        if has_more not in (True, False, 0, 1, "0", "1"):
+            from backend.douyin_rules import RuleError
+            raise RuleError("主页接口的分页结束标记无效，无法确认完整范围")
         if isinstance(has_more, bool):
             has_more = has_more
         else:
@@ -1916,6 +1959,8 @@ class DouyinClient:
                 "live_photo_urls": live_photo_urls,
                 "aweme_id": aweme_id,
                 "nickname": nickname,
+                "published": detail.get("create_time", detail.get("createTime")),
+                "description": desc,
                 "music_url": music_url,
             }
         else:
@@ -1997,6 +2042,8 @@ class DouyinClient:
                 "urls": [chosen_url] if chosen_url else [],
                 "aweme_id": aweme_id,
                 "nickname": nickname,
+                "published": detail.get("create_time", detail.get("createTime")),
+                "description": desc,
             }
 
 
@@ -2090,6 +2137,11 @@ def download_file(url: str, save_path: Path) -> int:
 
 def download_media(media_info: dict, target_dir: Path, custom_dir: Path = None,
                    skip_existing: bool = False, progress_key: str = "") -> dict:
+    with media_item_lock(target_dir, "douyin", media_info["aweme_id"]):
+        return _download_media_locked(media_info, target_dir, custom_dir, skip_existing, progress_key)
+
+
+def _download_media_locked(media_info, target_dir, custom_dir=None, skip_existing=False, progress_key=""):
     """根据解析的媒体信息执行下载
 
     skip_existing=True 时启用断点续传：目标文件/图集已完整存在于磁盘则跳过下载
@@ -2097,6 +2149,8 @@ def download_media(media_info: dict, target_dir: Path, custom_dir: Path = None,
     progress_key 非空时，会把已下载的作品 ID 记入持久化进度文件。
     """
     aweme_id = media_info["aweme_id"]
+    if not aweme_id or aweme_id == "unknown":
+        raise ValueError("作品缺少有效 ID，未写入文件")
     title = media_info["title"]
     item_type = media_info["type"]
     urls = media_info["urls"]
@@ -2106,23 +2160,27 @@ def download_media(media_info: dict, target_dir: Path, custom_dir: Path = None,
     if not urls:
         raise Exception("无法获取资源下载链接")
 
-    title_with_id = f"{aweme_id}_{title}"
     total_bytes = 0
-
-    user_dir = custom_dir if custom_dir else (target_dir / nickname)
-    user_dir.mkdir(parents=True, exist_ok=True)
+    user_dir = media_directory(
+        target_dir,
+        nickname,
+        grouped_directory=(target_dir / nickname / "回放") if (is_replay and not custom_dir) else custom_dir,
+    )
+    legacy = []
+    if skip_existing:
+        # Existing downloads remain in place, including old author/work folders.
+        legacy = known_media_paths(target_dir, "douyin", aweme_id, album=item_type != "video", completed=True)
+        legacy += [path for path in Path(target_dir).rglob(f"{aweme_id}_*")
+                  if not path.is_symlink() and path.resolve().is_relative_to(Path(target_dir).resolve())
+                  and (path.is_dir() if item_type != "video" else path.suffix == ".mp4")]
+    destination = allocate_media_path(target_dir, "douyin", aweme_id, nickname,
+                                     media_info.get("published"), media_info.get("description") or title,
+                                     album=item_type != "video", directory=user_dir, legacy_paths=legacy)
 
     if item_type == "video":
         type_label = "直播回放" if is_replay else "无水印视频"
         history_type = "直播回放" if is_replay else "视频"
-
-        # 如果是回放且未指定 custom_dir，放入作者的 回放/ 子目录
-        if is_replay and not custom_dir:
-            save_dir = user_dir / "回放"
-            save_dir.mkdir(parents=True, exist_ok=True)
-            save_file = save_dir / f"{title_with_id}.mp4"
-        else:
-            save_file = user_dir / f"{title_with_id}.mp4"
+        save_file = destination
 
         if skip_existing and save_file.exists() and save_file.stat().st_size > 0:
             _add_log(f"⏭️ 已下载过，跳过: {save_file.name}")
@@ -2138,16 +2196,17 @@ def download_media(media_info: dict, target_dir: Path, custom_dir: Path = None,
         _add_log(f"🎬 正在下载{type_label}: {save_file.name}")
         total_bytes = download_file(urls[0], save_file)
         _add_log(f"✅ {type_label}下载完成! 大小: {total_bytes / (1024 * 1024):.2f} MB")
-        add_history_item(title, history_type, save_file, total_bytes)
+        add_history_item(title, history_type, save_file, total_bytes, aweme_id=aweme_id)
         _progress_mark(progress_key, aweme_id)
     else:
-        folder_path = user_dir / title_with_id
+        folder_path = destination
         folder_path.mkdir(parents=True, exist_ok=True)
 
         # 图集断点续传：文件夹内图片数量已达到预期张数则整个跳过
         if skip_existing:
-            existing_imgs = len(list(folder_path.glob("*.jpeg")))
-            if existing_imgs >= len(urls):
+            expected = [folder_path / f"{i}.jpeg" for i in range(1, len(urls) + 1)]
+            expected += [folder_path / f"{i}_live.mp4" for i, url in enumerate(media_info.get("live_photo_urls") or [], 1) if url]
+            if all(p.is_file() and p.stat().st_size > 0 for p in expected):
                 _add_log(f"⏭️ 图集已下载过，跳过: {folder_path.name}")
                 _progress_mark(progress_key, aweme_id)
                 return {
@@ -2185,9 +2244,9 @@ def download_media(media_info: dict, target_dir: Path, custom_dir: Path = None,
 
         _add_log(f"✅ 图集全部下载完成! 总大小: {total_bytes / (1024 * 1024):.2f} MB")
 
-        # 下载图文背景音乐 (BGM)
+        # 下载图文背景音乐 (BGM，默认开启，可在设置中关闭)
         music_url = media_info.get("music_url")
-        if music_url:
+        if music_url and get_settings().get("save_douyin_bgm", True) is not False:
             save_music = folder_path / "bgm.mp3"
             if not (skip_existing and save_music.exists() and save_music.stat().st_size > 0):
                 _add_log("🎵 发现图文背景音乐，正在下载...")
@@ -2198,14 +2257,19 @@ def download_media(media_info: dict, target_dir: Path, custom_dir: Path = None,
                 except Exception as me:
                     _add_log(f"⚠️ 背景音乐下载失败: {me}")
 
-        add_history_item(title, "图文", folder_path, total_bytes)
+        add_history_item(title, "图文", folder_path, total_bytes, aweme_id=aweme_id)
         _progress_mark(progress_key, aweme_id)
+
+    finish_media(target_dir, "douyin", aweme_id, destination)
+    caption_path = save_file.with_suffix(".txt") if item_type == "video" else folder_path / "文案.txt"
+    write_caption(caption_path, media_info.get("description") or media_info.get("desc") or title)
 
     return {
         "id": aweme_id,
         "title": title,
         "type": "replay" if is_replay else item_type,
         "size_bytes": total_bytes,
+        "location": _download_locations([aweme_id])[0].get(aweme_id),
     }
 
 
@@ -2262,14 +2326,15 @@ def download_live_stream(room_info: dict, target_dir: Path, custom_dir: Path = N
     if not stream_url:
         raise Exception(f"未找到直播间 {room_id} 的可用播放流地址，可能主播尚未开播或已下播")
 
-    user_dir = custom_dir if custom_dir else (target_dir / author / "直播")
+    user_dir = media_directory(target_dir, author, grouped_directory=custom_dir or (target_dir / author / "直播"))
     user_dir.mkdir(parents=True, exist_ok=True)
 
     is_hls = ".m3u8" in stream_url.split("?")[0]
     ext = ".m3u8" if is_hls else ".flv"
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    file_name = f"{timestamp}_{title}_{room_id}{ext}"
-    save_file = user_dir / file_name
+    save_file = allocate_media_path(target_dir, "douyin-live", f"{room_id}:{time.time_ns()}", author,
+                                    room.get("create_time") or room.get("start_time"), title,
+                                    suffix=ext, directory=user_dir)
+    file_name = save_file.name
 
     _add_log(f"🔴 正在连接并录制直播流: {file_name}")
     total_bytes = 0
@@ -2340,10 +2405,8 @@ def download_music_file(music_info: dict, target_dir: Path) -> dict:
     if not urls:
         raise Exception("该音乐没有可用的播放/下载链接")
 
-    user_dir = target_dir / author
-    user_dir.mkdir(parents=True, exist_ok=True)
-
-    save_file = user_dir / f"原声_{music_id}_{title}.mp3"
+    save_file = allocate_media_path(target_dir, "douyin-music", music_id, author,
+                                    music_info.get("create_time") or music_info.get("publish_time"), title, suffix=".mp3")
     _add_log(f"🎵 正在下载音乐原声: {save_file.name}")
 
     total_bytes = download_file(urls[0], save_file)
@@ -2361,6 +2424,7 @@ def download_music_file(music_info: dict, target_dir: Path) -> dict:
 
 # ── 后台批处理执行器 ──────────────────────────────────────
 
+@snapshot_media_layout
 def _run_profile_download_task(sec_uid: str, max_pages: int, target_dir: Path):
     """后台线程：使用 API 获取用户所有发布作品并下载"""
     _add_log(f"正在准备抓取主页资源，目标 sec_uid: {sec_uid[:20]}...")
@@ -2376,7 +2440,7 @@ def _run_profile_download_task(sec_uid: str, max_pages: int, target_dir: Path):
         except Exception:
             pass
         nickname = clean_filename(nickname)
-        profile_dir = target_dir / f"{nickname}的作品"
+        profile_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / f"{nickname}的作品")
         profile_dir.mkdir(parents=True, exist_ok=True)
 
         # 第一步：收集所有作品列表
@@ -2476,6 +2540,7 @@ def _run_profile_download_task(sec_uid: str, max_pages: int, target_dir: Path):
         _set_task_state(status="failed")
 
 
+@snapshot_media_layout
 def _run_mix_download_task(mix_id: str, target_dir: Path):
     """后台线程：使用 API 获取合集所有视频并下载"""
     _add_log(f"正在准备抓取合集资源，目标 mix_id: {mix_id}...")
@@ -2556,7 +2621,7 @@ def _run_mix_download_task(mix_id: str, target_dir: Path):
             nickname = first_author.get("nickname", "未知用户")
         nickname = clean_filename(nickname)
 
-        mix_dir = target_dir / nickname / f"合集_{mix_name}"
+        mix_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / nickname / f"合集_{mix_name}")
         mix_dir.mkdir(parents=True, exist_ok=True)
 
         for idx, item in enumerate(all_items, 1):
@@ -2602,6 +2667,7 @@ def _run_mix_download_task(mix_id: str, target_dir: Path):
         _set_task_state(status="failed")
 
 
+@snapshot_media_layout
 def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_dir: Path):
     """后台线程：下载博主的作品、喜欢或合集（支持组合）"""
     _add_log(f"正在准备抓取博主资源，目标 sec_uid: {sec_uid[:20]}...")
@@ -2694,7 +2760,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
                         return
                     time.sleep(random.uniform(0.3, 0.8))
                 _add_log(f"🎉 博主作品下载结束! 成功: {downloaded - skipped}，跳过已下载: {skipped}，失败: {failed}")
-                add_history_item(f"{nickname}的作品", "批量", target_dir / nickname, downloaded)
+                add_history_item(f"{nickname}的作品", "批量", media_directory(target_dir, nickname), downloaded)
             else:
                 _add_log("该博主作品列表为空或获取失败。")
 
@@ -2737,7 +2803,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
                 time.sleep(random.uniform(1.0, 2.5))
 
             if all_items:
-                like_dir = target_dir / f"{nickname}的喜欢"
+                like_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / f"{nickname}的喜欢")
                 like_key = f"like:{sec_uid}"
                 _log_resume_status("喜欢批量任务", all_items, like_key)
                 _add_log(f"喜欢列表获取完成！共 {len(all_items)} 个作品待下载。")
@@ -2823,7 +2889,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
                         downloaded = 0
                         skipped = 0
                         failed = 0
-                        mix_dir = target_dir / nickname / f"合集_{clean_filename(mix_name)}"
+                        mix_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / nickname / f"合集_{clean_filename(mix_name)}")
                         mix_dir.mkdir(parents=True, exist_ok=True)
                         for idx, item in enumerate(mix_items, 1):
                             if _task_cancel_event.is_set():
@@ -2910,7 +2976,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
                         _add_log(f"❌ 第 {idx} 项日常下载失败: {e}")
                     time.sleep(random.uniform(0.5, 1.5))
                 _add_log(f"🎉 博主日常下载结束! 成功: {downloaded - skipped}，跳过已下载: {skipped}，失败: {failed}")
-                add_history_item(f"{nickname}的日常", "批量", target_dir / f"{nickname}的日常", downloaded)
+                add_history_item(f"{nickname}的日常", "批量", media_directory(target_dir, nickname, grouped_directory=target_dir / f"{nickname}的日常"), downloaded)
             else:
                 _add_log("该博主日常列表为空或获取失败。")
 
@@ -2956,7 +3022,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
                 downloaded = 0
                 skipped = 0
                 failed = 0
-                collect_dir = target_dir / f"{nickname}的收藏"
+                collect_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / f"{nickname}的收藏")
                 collect_dir.mkdir(parents=True, exist_ok=True)
                 for idx, item in enumerate(all_items, 1):
                     if _task_cancel_event.is_set():
@@ -3023,7 +3089,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
                 downloaded = 0
                 skipped = 0
                 failed = 0
-                replay_dir = target_dir / f"{nickname}的直播回放"
+                replay_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / f"{nickname}的直播回放")
                 replay_dir.mkdir(parents=True, exist_ok=True)
                 for idx, item in enumerate(all_items, 1):
                     if _task_cancel_event.is_set():
@@ -3060,6 +3126,7 @@ def _run_user_download_task(sec_uid: str, types: list, max_pages: int, target_di
         _set_task_state(status="failed")
 
 
+@snapshot_media_layout
 def _run_liked_download_task(sec_uid: str, max_pages: int, target_dir: Path):
     """后台线程：使用 API 获取用户所有点赞作品并下载"""
     _add_log(f"正在准备抓取点赞资源，目标 sec_uid: {sec_uid[:20] if sec_uid else '当前登录用户'}...")
@@ -3085,7 +3152,7 @@ def _run_liked_download_task(sec_uid: str, max_pages: int, target_dir: Path):
         except Exception:
             pass
         nickname = clean_filename(nickname)
-        liked_dir = target_dir / f"{nickname}的喜欢"
+        liked_dir = media_directory(target_dir, nickname, grouped_directory=target_dir / f"{nickname}的喜欢")
         liked_dir.mkdir(parents=True, exist_ok=True)
 
         # 第一步：收集所有作品列表
@@ -3195,6 +3262,7 @@ def _run_liked_download_task(sec_uid: str, max_pages: int, target_dir: Path):
         _set_task_state(status="failed")
 
 
+@snapshot_media_layout
 def _run_batch_items_download_task(items: list, target_dir: Path, source_name: str = ""):
     """后台线程：下载指定的作品列表"""
     _add_log(f"正在准备批量下载选中的 {len(items)} 个作品...")
@@ -3243,10 +3311,11 @@ def _run_batch_items_download_task(items: list, target_dir: Path, source_name: s
 
     _add_log(f"🎉 批量下载任务结束! 成功: {downloaded - skipped}，跳过已下载: {skipped}，失败: {failed}")
     if source_name and len(items) > 1 and downloaded > 0:
-        add_history_item(f"{source_name} (批量下载)", "批量", target_dir / source_name, 0)
+        add_history_item(f"{source_name} (批量下载)", "批量", media_directory(target_dir, source_name, grouped_directory=target_dir / source_name), 0)
     _set_task_state(status="completed")
 
 
+@snapshot_media_layout
 def _run_live_download_task(room_info: dict, target_dir: Path, quality: str = ""):
     """后台线程：实时录制直播流"""
     try:
@@ -3262,6 +3331,114 @@ def _run_live_download_task(room_info: dict, target_dir: Path, quality: str = ""
 
 
 # ── Blueprint API 路由 ────────────────────────────────────
+
+def get_download_queue():
+    global _queue_instance
+    from backend.douyin_queue import DownloadQueue, ProfileRunner, stream_transfer
+    with _queue_init_lock:
+        if _queue_instance is None:
+            def transfer(url, path, context):
+                return stream_transfer(url, path, context, get=http_requests.get,
+                                       proxies=get_proxies_dict(), headers={"User-Agent": USER_AGENT, "Referer": REFERER})
+            def bind_logger(logger):
+                _task_local.logger = logger
+            runner = ProfileRunner(DOUYIN_DIR, DouyinClient, DouyinClient.parse_media_info,
+                                   clean_filename, transfer, history=add_history_item, bind_logger=bind_logger,
+                                   text_enabled=media_text_enabled, folders_enabled=media_folders_enabled,
+                                   bgm_enabled=lambda: get_settings().get("save_douyin_bgm", True) is not False)
+            _queue_instance = DownloadQueue(DATA_DIR / "douyin_queue", runner,
+                                           activity_lock=_download_activity_lock,
+                                           external_busy=lambda: _task_state["status"] == "running")
+        return _queue_instance
+
+
+@douyin_bp.before_request
+def _guard_legacy_download():
+    # Hold a reservation until the handler has either completed its synchronous
+    # transfer or published its legacy running state. Queue scheduling uses this
+    # same lock, eliminating the check/start race.
+    legacy = {"douyin.download_single", "douyin.download_user", "douyin.download_liked", "douyin.download_batch", "douyin.clear_history"}
+    if request.endpoint not in legacy:
+        return None
+    if request.endpoint == "douyin.download_user":
+        data = request.get_json(silent=True)
+        if isinstance(data, dict) and data.get("types") == ["post"]:
+            return None
+    _download_activity_lock.acquire()
+    if request.endpoint == "douyin.clear_history" and _task_state["status"] == "running":
+        _download_activity_lock.release()
+        return jsonify({"error": "下载任务进行中，请停止后再清空下载目录"}), 409
+    if _queue_instance is not None and _queue_instance.has_active():
+        _download_activity_lock.release()
+        return jsonify({"error": "主页队列正在下载。可继续添加博主；使用单条、合集或直播功能前请暂停主页队列"}), 409
+    g.douyin_legacy_reserved = True
+
+
+@douyin_bp.teardown_request
+def _release_legacy_download(_error=None):
+    if getattr(g, "douyin_legacy_reserved", False):
+        g.douyin_legacy_reserved = False
+        _download_activity_lock.release()
+
+
+def _enqueue_profiles(authors, rules=None, mode=None):
+    from backend.douyin_rules import RuleError
+    try:
+        result = get_download_queue().enqueue(authors, rules, mode)
+        return jsonify({**result, "task_started": True, "queued": True, "message": "已加入主页下载队列"})
+    except RuleError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@douyin_bp.route("/queue", methods=["GET", "POST"])
+def profile_queue():
+    if request.method == "POST":
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "请求格式错误"}), 400
+        return _enqueue_profiles(data.get("authors"), data.get("rules"), data.get("mode"))
+    try:
+        since = max(0, int(request.args.get("since", "0")))
+    except ValueError:
+        return jsonify({"error": "进度游标格式错误"}), 400
+    return jsonify(get_download_queue().snapshot(since))
+
+
+@douyin_bp.route("/queue/mode", methods=["POST"])
+def profile_queue_mode():
+    from backend.douyin_rules import RuleError
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "请求格式错误"}), 400
+    try:
+        get_download_queue().set_mode(data.get("mode"))
+        return jsonify({"ok": True})
+    except RuleError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@douyin_bp.route("/queue/<job_id>/<action>", methods=["POST"])
+def profile_queue_control(job_id, action):
+    from backend.douyin_rules import RuleError
+    try:
+        get_download_queue().control(job_id, action)
+        return jsonify({"ok": True})
+    except KeyError:
+        return jsonify({"error": "任务不存在"}), 404
+    except RuleError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@douyin_bp.route("/queue/<job_id>/logs", methods=["GET"])
+def profile_queue_logs(job_id):
+    try:
+        since = max(0, int(request.args.get("since", "0")))
+        return jsonify(get_download_queue().logs(job_id, since))
+    except KeyError:
+        return jsonify({"error": "任务不存在"}), 404
+    except ValueError:
+        return jsonify({"error": "日志游标格式错误"}), 400
+
 
 @douyin_bp.route("/download-single", methods=["POST"])
 def download_single():
@@ -3734,10 +3911,14 @@ def detect_url():
 @douyin_bp.route("/download-user", methods=["POST"])
 def download_user():
     """解析并批量下载博主的主页内容 (作品/喜欢/合集)"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "请求格式错误"}), 400
+    if data.get("types") == ["post"]:
+        return _enqueue_profiles([{"sec_uid": data.get("sec_uid", ""), "nickname": data.get("nickname", "")}], data.get("rules"), data.get("mode"))
     if _task_state["status"] == "running":
         return jsonify({"error": "当前已有正在运行的批量下载任务，请等待完成"}), 400
 
-    data = request.get_json() or {}
     sec_uid = data.get("sec_uid", "").strip()
     types = data.get("types", []) # ["post", "like", "mix"]
     max_pages = int(data.get("max_pages", 10))
@@ -3769,43 +3950,25 @@ def download_user():
 
 @douyin_bp.route("/download-profile", methods=["POST"])
 def download_profile():
-    """解析并批量下载抖音用户主页"""
-    if _task_state["status"] == "running":
-        return jsonify({"error": "当前已有正在运行的批量下载任务，请等待完成"}), 400
-
-    data = request.get_json() or {}
-    profile_url = data.get("url", "").strip()
-    max_pages = int(data.get("scroll_depth", 10))
-
+    """Resolve a homepage and enqueue it without blocking other authors."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "请求格式错误"}), 400
+    profile_url = str(data.get("url", "")).strip()
     if not profile_url:
         return jsonify({"error": "请输入有效的主页链接"}), 400
-
-    # 解析真实主页 URL
-    client = DouyinClient()
-    resolved = client.resolve_share_url(profile_url)
-
-    # 提取 sec_uid
-    match = re.search(r"/user/([A-Za-z0-9_-]+)", resolved)
-    if not match:
-        return jsonify({"error": "未能从链接解析出用户的 sec_uid，请确认主页格式是否正确"}), 400
-
-    sec_uid = match.group(1)
-    ensure_douyin_dirs()
-
-    # 启动异步后台批量下载任务
-    _set_task_state(status="running")
-    _task_cancel_event.clear()  # 清除取消标志
-    thread = threading.Thread(
-        target=_run_profile_download_task,
-        args=(sec_uid, max_pages, DOUYIN_DIR),
-        daemon=True
-    )
-    thread.start()
-
-    return jsonify({
-        "message": "已在后台启动主页批量解析下载任务",
-        "sec_uid": sec_uid
-    })
+    try:
+        client = DouyinClient()
+        try:
+            resolved = client.resolve_share_url(profile_url)
+        finally:
+            client.session.close()
+        match = re.search(r"/user/([A-Za-z0-9_-]+)", resolved)
+        if not match:
+            return jsonify({"error": "未能识别博主主页"}), 400
+        return _enqueue_profiles([{"sec_uid": match.group(1)}], data.get("rules"), data.get("mode"))
+    except Exception:
+        return jsonify({"error": "主页链接解析失败，请检查链接与网络"}), 400
 
 
 @douyin_bp.route("/download-liked", methods=["POST"])
@@ -3887,51 +4050,84 @@ def get_progress():
 
 @douyin_bp.route("/history", methods=["GET"])
 def get_history():
-    """获取抖音下载历史记录"""
-    history = load_json(HISTORY_FILE, [])
-    # 自动过滤并清理 0.00 MB 或无效的虚假批量记录
-    valid_history = []
-    cleaned = False
-    for item in history:
-        if item.get("type") == "批量" and (item.get("size") in ["0.00 MB", "0.00 B", "0 MB", "0 B", "未知"] or not item.get("path") or not Path(item.get("path", "")).exists()):
-            cleaned = True
-            continue
-        valid_history.append(item)
-    if cleaned:
-        save_json(HISTORY_FILE, valid_history)
-    return jsonify(valid_history)
+    with _history_lock:
+        """获取抖音下载历史记录"""
+        history = load_json(HISTORY_FILE, [])
+        # 自动过滤并清理 0.00 MB 或无效的虚假批量记录
+        valid_history = []
+        cleaned = False
+        for item in history:
+            if item.get("type") == "批量" and (item.get("size") in ["0.00 MB", "0.00 B", "0 MB", "0 B", "未知"] or not item.get("path") or not Path(item.get("path", "")).exists()):
+                cleaned = True
+                continue
+            valid_history.append(item)
+        if cleaned:
+            _save_douyin_history(valid_history)
+        return jsonify(valid_history)
+
+
+@douyin_bp.route("/download-locations", methods=["POST"])
+def get_download_locations():
+    from backend.douyin_locations import valid_post_id
+    data = request.get_json(silent=True)
+    ids = data.get("aweme_ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list) or len(ids) > 100 or not all(valid_post_id(value) for value in ids):
+        return jsonify({"error": "作品 ID 列表格式错误"}), 400
+    locations, _ = _download_locations(list(dict.fromkeys(ids)))
+    return jsonify({"locations": locations})
+
+
+@douyin_bp.route("/reveal-download", methods=["POST"])
+def reveal_download():
+    from backend.douyin_locations import safe_download_path, show_in_file_manager, valid_post_id
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) != {"aweme_id"} or not valid_post_id(data.get("aweme_id")):
+        return jsonify({"error": "请选择已下载的作品"}), 400
+    post_id = data["aweme_id"]
+    locations, paths = _download_locations([post_id])
+    path = paths.get(post_id)
+    if path is None or not path.exists():
+        return jsonify({"error": "本地文件不存在或已移动，请重新下载", "location": locations[post_id]}), 404
+    # Recheck the resolved path immediately before invoking the file manager.
+    if safe_download_path(str(path), DOUYIN_DIR) != path:
+        return jsonify({"error": "下载位置不可用"}), 400
+    try:
+        show_in_file_manager(path)
+        return jsonify({"message": "已打开图集文件夹" if path.is_dir() else "已在文件管理器中显示", "location": locations[post_id]})
+    except (OSError, subprocess.SubprocessError) as exc:
+        return jsonify({"error": "无法打开文件管理器，请确认本机桌面环境可用"}), 500
 
 
 @douyin_bp.route("/history", methods=["DELETE"])
 def clear_history():
-    """清除抖音下载历史记录及下载的文件"""
-    import shutil
-    save_json(HISTORY_FILE, [])
-    # 清空下载文件夹中的所有文件和文件夹
-    if DOUYIN_DIR.exists():
-        for item in DOUYIN_DIR.iterdir():
-            try:
-                if item.is_file():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item)
-            except Exception as e:
-                _add_log(f"⚠️ 清理文件 {item.name} 失败: {e}")
-    return jsonify({"message": "历史记录和已下载的文件已清空"})
-
+    with _history_lock:
+        """清除抖音下载历史记录及下载的文件"""
+        import shutil
+        _save_douyin_history([])
+        # 清空下载文件夹中的所有文件和文件夹
+        if DOUYIN_DIR.exists():
+            for item in DOUYIN_DIR.iterdir():
+                try:
+                    if item.is_file():
+                        item.unlink()
+                    elif item.is_dir():
+                        shutil.rmtree(item)
+                except Exception as e:
+                    _add_log(f"⚠️ 清理文件 {item.name} 失败: {e}")
+        return jsonify({"message": "历史记录和已下载的文件已清空"})
 
 @douyin_bp.route("/history/delete-item", methods=["POST"])
 def delete_history_item():
-    """从下载历史中删除单条记录"""
-    data = request.get_json() or {}
-    idx = data.get("index")
-    history = load_json(HISTORY_FILE, [])
-    if isinstance(idx, int) and 0 <= idx < len(history):
-        removed = history.pop(idx)
-        save_json(HISTORY_FILE, history)
-        return jsonify({"message": "记录已删除", "item": removed})
-    return jsonify({"error": "记录索引无效"}), 400
-
+    with _history_lock:
+        """从下载历史中删除单条记录"""
+        data = request.get_json() or {}
+        idx = data.get("index")
+        history = load_json(HISTORY_FILE, [])
+        if isinstance(idx, int) and 0 <= idx < len(history):
+            removed = history.pop(idx)
+            _save_douyin_history(history)
+            return jsonify({"message": "记录已删除", "item": removed})
+        return jsonify({"error": "记录索引无效"}), 400
 
 @douyin_bp.route("/open-folder", methods=["POST"])
 def open_folder():

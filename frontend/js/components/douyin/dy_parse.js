@@ -183,6 +183,7 @@ const DyParsePage = {
                 </div>
             </div>
 
+            ${DyQueueUI.renderPanel()}
             <!-- 下载进度 / 直播录制监控卡片 -->
             <div class="card" id="dy-download-status" style="display: none;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--spacing-md); flex-wrap: wrap; gap: 8px;">
@@ -266,6 +267,7 @@ const DyParsePage = {
     },
 
     async init() {
+        DyQueueUI.start();
         this.detectedData = null;
         const btnWrapper = document.getElementById('dy-download-btn-wrapper');
         try {
@@ -275,7 +277,7 @@ const DyParsePage = {
             if (data && (data.status === 'running' || (data.logs && data.logs.length > 0))) {
                 document.getElementById('dy-download-status').style.display = 'block';
                 const logContainer = document.getElementById('dy-log-container');
-                logContainer.innerHTML = data.logs.map(l => `<div style="margin-bottom: 4px;">${l}</div>`).join('');
+                this.appendLegacyLogs(data.logs);
                 logContainer.scrollTop = logContainer.scrollHeight;
 
                 if (data.last_saved_path) {
@@ -333,6 +335,10 @@ const DyParsePage = {
         detectBtn.disabled = true;
         detectBtn.textContent = '检测中...';
 
+        const requestToken = this._parseToken = (this._parseToken || 0) + 1;
+        const requestInput = document.getElementById('dy-url-input');
+        const requestEpoch = LinkWorkspace.epoch;
+        const currentRequest = () => this._parseToken === requestToken && LinkWorkspace.epoch === requestEpoch && Router.currentKey === 'dy_parse' && document.getElementById('dy-url-input') === requestInput && requestInput.value.trim() === url;
         try {
             const res = await fetch('/api/douyin/detect-url', {
                 method: 'POST',
@@ -340,6 +346,8 @@ const DyParsePage = {
                 body: JSON.stringify({ url })
             });
             const data = await res.json();
+            if (!currentRequest()) return;
+            if (Router.currentKey !== 'dy_parse' || document.getElementById('dy-url-input')?.value.trim() !== url) return;
             if (data.error) throw new Error(data.error);
 
             this.detectedData = data;
@@ -456,7 +464,11 @@ const DyParsePage = {
                 commentsBtn.style.display = canComments ? 'inline-flex' : 'none';
             }
 
+            return true;
         } catch (err) {
+            if (!currentRequest()) return;
+            if(LinkWorkspace.active)LinkWorkspace.notice(LinkWorkspace.active, "解析失败：" + err.message);
+            if (Router.currentKey !== 'dy_parse' || document.getElementById('dy-url-input')?.value.trim() !== url) return;
             Toast.show(err.message, 'error');
             this.detectedData = null;
             const btnWrapper = document.getElementById('dy-download-btn-wrapper');
@@ -486,7 +498,7 @@ const DyParsePage = {
 
         const maxPagesWrap = document.getElementById('dy-max-pages-wrap');
         if (maxPagesWrap) {
-            maxPagesWrap.style.display = (type === 'live') ? 'none' : 'block';
+            maxPagesWrap.style.display = (type === 'live' || type === 'post') ? 'none' : 'block';
         }
 
         const qualityWrap = document.getElementById('dy-live-quality-wrap');
@@ -507,6 +519,12 @@ const DyParsePage = {
 
         const isLiveMode = isLive || this.selectedType === 'live' || (this.detectedData && this.detectedData.type === 'live' && this.selectedType === 'live');
 
+        if (this.detectedData && this.selectedType === 'post' && ['user','live'].includes(this.detectedData.type)) {
+            parseBtn.textContent = '设置规则并加入队列';
+            parseBtn.className = 'btn btn-primary'; parseBtn.disabled = false;
+            parseBtn.onclick = () => DyParsePage.startDownload();
+            return;
+        }
         if (isRunning && isLiveMode) {
             parseBtn.textContent = '⏹️ 停止录制并保存';
             parseBtn.className = 'btn btn-error';
@@ -659,6 +677,12 @@ const DyParsePage = {
         }
 
         const data = this.detectedData;
+        if (this.selectedType === 'post' && ['user','live'].includes(data.type)) {
+            btn.disabled = false;
+            this.updateDownloadBtnLabel();
+            DyQueueUI.open([{sec_uid:data.sec_uid || data.id,nickname:data.nickname || document.getElementById('dy-user-preview-name')?.textContent || ''}],{single:true});
+            return;
+        }
         const isLiveSelected = (this.selectedType === 'live' || (data && data.type === 'live' && this.selectedType === 'live'));
 
         // 2. 准备立即显示本地进度卡片与正确视图
@@ -756,49 +780,43 @@ const DyParsePage = {
         }
     },
 
+    appendLegacyLogs(lines) {
+        const box = document.getElementById('dy-log-container');
+        if(!box)return;
+        const old = this._legacyLogs || [];
+        let overlap=Math.min(old.length,lines.length);
+        while(overlap && old.slice(-overlap).join('\n')!==lines.slice(0,overlap).join('\n'))overlap--;
+        if(!overlap){box.replaceChildren();}
+        for(const line of lines.slice(overlap)){const el=document.createElement('div');el.textContent=line;el.style.marginBottom='4px';box.appendChild(el);}
+        while(box.children.length>300)box.firstChild.remove();
+        this._legacyLogs=lines.slice();
+        if(lines.length>overlap)box.scrollTop=box.scrollHeight;
+    },
+
     startProgressPolling() {
         document.getElementById('dy-download-status').style.display = 'block';
-        const logContainer = document.getElementById('dy-log-container');
-        const cancelBtn = document.getElementById('dy-cancel-btn');
-
-        if (this.pollTimer) clearInterval(this.pollTimer);
-
-        this.pollTimer = setInterval(async () => {
+        clearTimeout(this.pollTimer);
+        const generation = (this._pollGeneration || 0) + 1;
+        this._pollGeneration=generation;
+        const poll = async () => {
+            if(this._pollGeneration!==generation || Router.currentKey!=='dy_parse')return;
             try {
-                const res = await fetch('/api/douyin/progress');
-                const data = await res.json();
-
-                if (data.last_saved_path) {
-                    this.lastSavedPath = data.last_saved_path;
+                const res=await fetch('/api/douyin/progress');const data=await res.json();
+                if(this._pollGeneration!==generation)return;
+                if(data.last_saved_path)this.lastSavedPath=data.last_saved_path;
+                this.updateStatusView(data);this.appendLegacyLogs(data.logs || []);
+                if(['completed','failed','cancelled','idle'].includes(data.status)){
+                    this.updateDownloadBtnLabel(false,false);return;
                 }
+            } catch(_) {}
+            if(this._pollGeneration===generation)this.pollTimer=setTimeout(poll,1200);
+        };
+        poll();
+    },
 
-                this.updateStatusView(data);
-
-                // update logs
-                if (data.logs && data.logs.length > 0) {
-                    logContainer.innerHTML = data.logs.map(l => `<div style="margin-bottom: 4px;">${l}</div>`).join('');
-                    logContainer.scrollTop = logContainer.scrollHeight;
-                }
-
-                // 检查状态
-                if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled' || data.status === 'idle') {
-                    clearInterval(this.pollTimer);
-                    this.pollTimer = null;
-                    cancelBtn.style.display = 'none';
-                    this.updateDownloadBtnLabel(false, false);
-
-                    if (data.status === 'completed') {
-                        Toast.show(data.task_type === 'live' ? '直播录制已完成并保存！' : '下载任务完成！', 'success');
-                    } else if (data.status === 'cancelled') {
-                        Toast.show(data.task_type === 'live' ? '已停止直播录制并保存' : '下载已取消', 'info');
-                    } else if (data.status === 'failed') {
-                        Toast.show('任务执行失败', 'error');
-                    }
-                } else {
-                    cancelBtn.style.display = 'flex';
-                }
-            } catch(e) {}
-        }, 1000);
+    onHide() {
+        clearTimeout(this.pollTimer);this._pollGeneration=(this._pollGeneration||0)+1;
+        DyQueueUI.stop();DyQueueUI.close();
     },
 
     async cancelDownload() {
@@ -889,6 +907,6 @@ const DyParsePage = {
     },
 
     destroy() {
-        if (this.pollTimer) clearInterval(this.pollTimer);
+        this.onHide();this._legacyLogs=[];
     }
 };

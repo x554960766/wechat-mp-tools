@@ -75,9 +75,14 @@ const Router = {
     },
 
     async handleRouting() {
+        if (typeof LinkWorkspace !== 'undefined') LinkWorkspace.leave();
         const hash = window.location.hash.slice(1) || 'login';
         const pageKey = hash.split('?')[0]; // 去掉查询参数
         const page = this.routes[pageKey];
+
+        if (this.currentPage && this.currentKey !== pageKey && typeof this.currentPage.onHide === 'function') {
+            this.currentPage.onHide();
+        }
 
         // 公众号精简模式：未打包的页面直接回退，避免渲染出调用 501 接口的空页面
         if (window.MP_MODE && Array.isArray(window.MP_MODE.allowed) &&
@@ -220,6 +225,7 @@ const Router = {
                     console.error('onShow hook error:', err);
                 }
             }
+            if (this.currentKey === pageKey) LinkWorkspace.mount(pageKey, this.pageCache[pageKey].el);
             return;
         }
 
@@ -244,6 +250,7 @@ const Router = {
             if (typeof page.init === 'function') {
                 await page.init(routeParams);
             }
+            if (this.currentKey === pageKey) LinkWorkspace.mount(pageKey, pageEl);
         } catch (err) {
             console.error('Routing load error:', err);
             pageEl.innerHTML = `

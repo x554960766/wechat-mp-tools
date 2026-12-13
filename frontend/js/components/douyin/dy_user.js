@@ -8,6 +8,7 @@ const DyUserPage = {
     loadingMore: false,
     isSelectMode: false,
     currentTab: 'post',
+    selectedAuthors: new Set(),
 
     render() {
         return `
@@ -37,6 +38,10 @@ const DyUserPage = {
                             </button>
                         </div>
 
+                        <div class="dyq-toolbar dyq-between" id="dy-user-bulk-toolbar" style="display:none">
+                            <label><input type="checkbox" id="dy-author-select-all" onchange="DyUserPage.selectAllAuthors(this.checked)"><span id="dy-author-selection-count">选择博主</span></label>
+                            <div class="dyq-flex"><button class="dyq-clear" onclick="DyUserPage.selectAllAuthors(false)">取消选择</button><button class="btn btn-primary btn-sm" id="dy-author-bulk-download" onclick="DyUserPage.downloadSelectedAuthors()" disabled>批量下载</button></div>
+                        </div>
                         <!-- 创作者网格 -->
                         <div id="dy-user-favorites-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--spacing-md);">
                             <!-- 动态加载 -->
@@ -88,7 +93,7 @@ const DyUserPage = {
                                             <polyline points="7 10 12 15 17 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                                             <line x1="12" y1="15" x2="12" y2="3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                                         </svg>
-                                        批量下载全部作品
+                                        下载主页作品
                                     </button>
                                     <button class="btn btn-secondary" onclick="DyUserPage.toggleFavoriteAuthor()" id="dy-user-fav-btn" style="display: flex; align-items: center; gap: 6px; padding: 0 16px; height: 38px;">
                                         <span id="dy-user-fav-star">⭐</span>
@@ -497,6 +502,10 @@ const DyUserPage = {
 
     async downloadAll() {
         if (!this.user) return;
+        if (this.currentTab === 'post') {
+            DyQueueUI.open([{sec_uid:this.secUid, nickname:this.user.nickname}], {single:true});
+            return;
+        }
 
         const btn = document.getElementById('dy-user-download-btn');
         btn.disabled = true;
@@ -559,6 +568,13 @@ const DyUserPage = {
         const btn = document.getElementById('dy-user-download-btn');
         if (!btn) return;
 
+        if (this.currentTab === 'post') {
+            btn.className = 'btn btn-primary';
+            btn.textContent = '下载主页作品';
+            btn.disabled = false;
+            btn.onclick = () => this.downloadAll();
+            return;
+        }
         const label = this.getTabLabel(this.currentTab);
 
         if (status === 'running') {
@@ -896,6 +912,10 @@ const DyUserPage = {
         if (!grid || !empty) return;
 
         const list = this.getFavoriteAuthors();
+        const validIds = new Set(list.map(a=>a.sec_uid));
+        for (const id of this.selectedAuthors) if (!validIds.has(id)) this.selectedAuthors.delete(id);
+        const toolbar = document.getElementById('dy-user-bulk-toolbar');
+        if (toolbar) toolbar.style.display = list.length ? 'flex' : 'none';
         if (countEl) countEl.textContent = `已收藏 ${list.length} 位`;
 
         if (list.length === 0) {
@@ -920,11 +940,12 @@ const DyUserPage = {
             const escUniqueId = this.esc(uniqueId);
 
             return `
-                <div class="favorite-card card" 
-                     style="display: flex; gap: 10px; align-items: center; padding: 12px 14px; cursor: pointer; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; border-radius: 10px; border: 1.5px solid var(--border-color); background: var(--bg-card); position: relative;"
+                <div class="favorite-card card ${this.selectedAuthors.has(secUid) ? 'dyq-selected' : ''}" data-sec-uid="${escSecUid}"
+                     style="display: flex; flex-wrap:wrap; gap: 10px; align-items: center; padding: 12px 14px; cursor: pointer; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; border-radius: 10px; border: 1.5px solid var(--border-color); background: var(--bg-card); position: relative;"
                      onmouseenter="this.style.transform='translateY(-3px)'; this.style.borderColor='var(--primary)'; this.style.boxShadow='var(--shadow-md)';"
                      onmouseleave="this.style.transform=''; this.style.borderColor='var(--border-color)'; this.style.boxShadow='';"
-                     onclick="DyUserPage.selectAuthor('${escSecUid}')">
+                     onclick="DyUserPage.selectAuthor(this.dataset.secUid)">
+                    <input type="checkbox" class="dyq-author-check" data-sec-uid="${escSecUid}" aria-label="选择 ${escName}" ${this.selectedAuthors.has(secUid)?'checked':''} onclick="event.stopPropagation()" onchange="DyUserPage.toggleAuthorSelection(this.dataset.secUid,this.checked)">
                     <img src="${escAvatar}" alt="${escName}" 
                          style="width: 44px; height: 44px; border-radius: 50%; object-fit: cover; border: 1.5px solid rgba(0,0,0,0.08); background: var(--bg-secondary); flex-shrink: 0;" 
                          onerror="this.src='${defaultAvatar}'">
@@ -932,14 +953,46 @@ const DyUserPage = {
                         <h4 style="margin: 0; font-size: 0.96rem; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3;" title="${escName}">${escName}</h4>
                         <p style="margin: 4px 0 0 0; font-family: monospace; font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escUniqueId}">${escUniqueId ? 'ID: ' + escUniqueId : '点击进入主页'}</p>
                     </div>
-                    <button onclick="event.stopPropagation(); DyUserPage.removeFavoriteAuthor('${escSecUid}')" 
+                    <button data-sec-uid="${escSecUid}" onclick="event.stopPropagation(); DyUserPage.removeFavoriteAuthor(this.dataset.secUid)"
                             title="取消收藏" 
                             style="width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border-color); background: transparent; color: var(--text-muted); display: flex; align-items: center; justify-content: center; font-size: 12px; cursor: pointer; flex-shrink: 0; transition: all 0.2s; padding: 0;" 
                             onmouseenter="this.style.background='rgba(239, 68, 68, 0.12)'; this.style.color='#ef4444'; this.style.borderColor='rgba(239, 68, 68, 0.3)';" 
                             onmouseleave="this.style.background='transparent'; this.style.color='var(--text-muted)'; this.style.borderColor='var(--border-color)';">✕</button>
+                    <div class="dyq-author-actions" style="width:100%;justify-content:flex-end"><button class="btn btn-secondary btn-sm" data-sec-uid="${escSecUid}" onclick="event.stopPropagation(); DyUserPage.downloadAuthor(this.dataset.secUid)">下载主页</button></div>
                 </div>
             `;
         }).join('');
+        this.updateAuthorSelection();
+    },
+
+    updateAuthorSelection() {
+        const count = this.selectedAuthors.size;
+        const label = document.getElementById('dy-author-selection-count');
+        const all = document.getElementById('dy-author-select-all');
+        const button = document.getElementById('dy-author-bulk-download');
+        if(label)label.textContent = count ? `已选 ${count} 位博主` : '选择博主';
+        if(all){const total=this.getFavoriteAuthors().length;all.checked=!!total&&count===total;all.indeterminate=count>0&&count<total;}
+        if(button){button.textContent=count?`批量下载（${count}）`:'批量下载';button.disabled=!count;}
+    },
+
+    toggleAuthorSelection(secUid, selected) {
+        selected ? this.selectedAuthors.add(secUid) : this.selectedAuthors.delete(secUid);
+        document.querySelectorAll('#dy-user-favorites-grid .favorite-card').forEach(card=>card.classList.toggle('dyq-selected',this.selectedAuthors.has(card.dataset.secUid)));
+        this.updateAuthorSelection();
+    },
+
+    selectAllAuthors(selected) {
+        this.selectedAuthors = new Set(selected ? this.getFavoriteAuthors().map(a=>a.sec_uid) : []);
+        this.renderFavoriteAuthors();
+    },
+
+    downloadSelectedAuthors() {
+        DyQueueUI.open(this.getFavoriteAuthors().filter(a=>this.selectedAuthors.has(a.sec_uid)));
+    },
+
+    downloadAuthor(secUid) {
+        const author = this.getFavoriteAuthors().find(a=>a.sec_uid===secUid);
+        if(author)DyQueueUI.open([author],{single:true});
     },
 
     removeFavoriteAuthor(secUid) {

@@ -6,6 +6,7 @@
 import sys
 import json
 import os
+import re
 import tempfile
 import time
 import random
@@ -19,11 +20,7 @@ from backend.runtime import app_dir
 APP_VERSION = "2.3.10"
 
 # ── 路径配置 ──────────────────────────────────────────────
-if getattr(sys, 'frozen', False):
-    # 打包后数据保存在 exe 或 .app 旁边，避免写入应用包内部。
-    SCRIPT_DIR = app_dir()
-else:
-    SCRIPT_DIR = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = app_dir()
 DATA_DIR = SCRIPT_DIR / "data"
 OUTPUT_DIR = DATA_DIR / "articles_full"
 CONFIG_FILE = DATA_DIR / "wechat_mp_config.json"
@@ -47,6 +44,13 @@ DEFAULT_HEADERS = {
 
 # ── 默认应用设置 ──────────────────────────────────────────
 DEFAULT_SETTINGS = {
+    "save_media_text": False,
+    "media_use_folders": False,
+    "media_bili_subtitle": False,
+    "media_bili_danmaku": False,
+    "media_bili_poster": False,
+    "save_xhs_html": False,
+    "save_douyin_bgm": True,
     "download_dir": str(OUTPUT_DIR),
     "page_size": 10,
     "max_articles": 50,
@@ -141,6 +145,11 @@ def save_json(filepath: Path, data):
 def get_settings() -> dict:
     """获取应用设置"""
     settings = load_json(APP_SETTINGS_FILE, DEFAULT_SETTINGS.copy())
+    # 兼容老版本 B 站弹幕/字幕配置键，防止升级后静默失效
+    if "media_bili_danmaku" not in settings and "bili_download_danmaku" in settings:
+        settings["media_bili_danmaku"] = bool(settings["bili_download_danmaku"])
+    if "media_bili_subtitle" not in settings and "bili_download_subtitle" in settings:
+        settings["media_bili_subtitle"] = bool(settings["bili_download_subtitle"])
     # 合并默认值（防止缺少新增的配置项）
     for key, val in DEFAULT_SETTINGS.items():
         if key not in settings:
@@ -156,17 +165,19 @@ def get_settings() -> dict:
             settings[s_key] = os.environ.get(env_key, "").strip()
 
     # 容器/迁移场景：设置里记的是另一台机器的绝对路径（比如桌面版的
-    # /Users/xxx/data/articles_full），在当前环境根本不存在，会导致下载失败。
-    # 这种情况下回落到环境变量 DOWNLOAD_DIR，不改写用户的设置文件。
+    # /Users/xxx/data/articles_full 或 Windows 的 D:\...），在当前环境根本不存在，会导致下载失败。
+    # 这种情况下回落到环境变量 DOWNLOAD_DIR 或容器默认 OUTPUT_DIR，不改写用户的设置文件。
     env_dir = os.environ.get("DOWNLOAD_DIR", "").strip()
-    if env_dir:
+    in_docker = os.path.exists("/.dockerenv")
+    if env_dir or in_docker:
         current = str(settings.get("download_dir") or "")
+        is_windows_drive = os.name != "nt" and bool(re.match(r"^[A-Za-z]:[\\/]", current))
         try:
-            current_ok = bool(current) and Path(current).exists()
+            current_ok = bool(current) and not is_windows_drive and Path(current).exists()
         except OSError:
             current_ok = False
         if not current_ok:
-            settings["download_dir"] = env_dir
+            settings["download_dir"] = env_dir or str(OUTPUT_DIR)
     return settings
 
 

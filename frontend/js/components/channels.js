@@ -115,7 +115,7 @@ const ChannelsPage = {
     },
 
     async fetchProfile() {
-        if (this.isParsing) return;
+        // A new route generation may supersede an in-flight parse. Request tokens below guard results.
 
         const input = document.getElementById('channels-url-input');
         const shareUrl = input?.value.trim();
@@ -137,13 +137,22 @@ const ChannelsPage = {
         const resultContainer = document.getElementById('channels-result-container');
         if (resultContainer) resultContainer.style.display = 'none';
 
+        const requestToken = this._parseToken = (this._parseToken || 0) + 1;
+        const requestInput = document.getElementById('channels-url-input');
+        const requestEpoch = LinkWorkspace.epoch;
+        const currentRequest = () => this._parseToken === requestToken && LinkWorkspace.epoch === requestEpoch && Router.currentKey === 'channels' && document.getElementById('channels-url-input') === requestInput && requestInput.value.trim() === shareUrl;
         try {
             const data = await API.channels.fetchVideoProfile(shareUrl);
+            if (!currentRequest()) return;
+            if (Router.currentKey !== 'channels' || input.value.trim() !== shareUrl) return;
             this.showStatus(null);
             this.currentVideoData = data;
             this.renderResult(data);
             Toast.success('视频解析成功！');
+            return true;
         } catch (err) {
+            if (!currentRequest()) return;
+            if(LinkWorkspace.active)LinkWorkspace.notice(LinkWorkspace.active, "解析失败：" + err.message);
             this.showStatus(`解析失败: ${err.message || '未知错误'}，请检查链接或稍后重试。`, true);
         } finally {
             this.isParsing = false;
@@ -364,19 +373,15 @@ const ChannelsPage = {
         });
     },
 
-    startDownloadFlow(url, description, createtime, decodeKey = null) {
-        const successPanel = document.getElementById('download-success-panel');
-        if (successPanel) successPanel.style.display = 'none';
-
-        App.downloadChannelsVideo(url, description, createtime, decodeKey, (res) => {
-            if (successPanel) {
-                document.getElementById('saved-filename').textContent = res.filename;
-                document.getElementById('saved-path').textContent = res.path;
-                this.savedFilePath = res.path;
-                successPanel.style.display = 'block';
-                successPanel.scrollIntoView({ behavior: 'smooth' });
-            }
-        });
+    async startDownloadFlow(url, description, createtime, decodeKey = null) {
+        if (!LinkWorkspace.begin('channels')) return;
+        try {
+            const fi=this.currentVideoData?.data?.feedInfo||{}, ai=this.currentVideoData?.data?.authorInfo||{};
+            const res = await API.channels.downloadAsync(url, description, createtime, decodeKey, {author:ai.nickname||'',work_id:fi.id||''});
+            if (!res.success || !res.task_id) throw new Error(res.error || '无法启动下载');
+            LinkWorkspace.track('channels', res.task_id);
+        } catch (err) { Toast.error('启动下载失败：' + err.message); }
+        finally { LinkWorkspace.end('channels'); }
     },
 
     async downloadRawBrowser(btn) {

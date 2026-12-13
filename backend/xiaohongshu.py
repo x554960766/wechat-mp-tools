@@ -21,6 +21,8 @@ from urllib.parse import urlparse, quote
 from lxml import etree
 from flask import Blueprint, jsonify, request
 
+from backend.media_output import (media_text_enabled, write_caption, allocate_media_path,
+                                  publication_datetime, media_item_lock, media_folders_enabled, finish_media)
 from backend.config import (
     DATA_DIR, load_json, save_json, get_settings, get_proxies_dict, report_proxy_status
 )
@@ -126,7 +128,7 @@ def is_watermarked_stream(stream: dict) -> bool:
     desc = str(stream.get("streamDesc") or "").upper()
     return desc.endswith("259") or "WATERMARK" in desc
 
-def write_note_text(note_dir: Path, detail: dict) -> int:
+def write_note_text(note_dir: Path, detail: dict, filename="文案.txt") -> int:
     """把笔记文字内容写入 文案.txt（对应 XHS-Downloader 记录的作品标题/描述/标签/数据字段）。
     返回写入字节数；失败不抛异常（不影响媒体下载）。"""
     try:
@@ -145,14 +147,12 @@ def write_note_text(note_dir: Path, detail: dict) -> int:
             detail.get("desc", "") or "",
         ]
         content = "\n".join(lines)
-        text_path = note_dir / "文案.txt"
-        text_path.write_text(content, encoding="utf-8")
-        return text_path.stat().st_size
+        return write_caption(note_dir / filename, content)
     except Exception as e:
         print(f"写入文案失败: {e}")
         return 0
 
-def write_note_html(note_dir: Path, detail: dict, video_file: str = None, image_items: list = None) -> int:
+def write_note_html(note_dir: Path, detail: dict, video_file: str = None, image_items: list = None, filename: str = "index.html") -> int:
     """生成与原文相似、可直接双击打开的 index.html，引用本地已下载的媒体文件（离线可看）。
     返回写入字节数；失败不抛异常。"""
     try:
@@ -209,7 +209,7 @@ img,video{{width:100%;border-radius:8px;margin:8px 0;display:block;}}
 <div class="stats">{stats_line}</div>
 <div class="link">原文: <a href="{link}">{link}</a></div>
 </div></body></html>"""
-        html_path = note_dir / "index.html"
+        html_path = note_dir / filename
         html_path.write_text(html_doc, encoding="utf-8")
         return html_path.stat().st_size
     except Exception as e:
@@ -487,18 +487,10 @@ class XhsClient:
             "share": self.format_count(interact.get("shareCount") or interact.get("share_count"))
         }
 
-        t = note.get("time") or note.get("last_update_time")
-        if t:
-            try:
-                dt = datetime.fromtimestamp(float(t) / 1000)
-                publish_time = dt.strftime("%Y-%m-%d %H:%M:%S")
-                timestamp = int(float(t) / 1000)
-            except Exception:
-                publish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                timestamp = int(time.time())
-        else:
-            publish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            timestamp = int(time.time())
+        # last_update_time is an edit time, not a publication time.
+        dt = publication_datetime(note.get("time") or note.get("create_time") or note.get("createTime"))
+        publish_time = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else ""
+        timestamp = int(dt.timestamp()) if dt else 0
 
         user_info = note.get("user") or {}
         author_id = user_info.get("userId") or user_info.get("user_id") or ""
@@ -1506,7 +1498,8 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
     client = XhsClient()
     history = load_json(XHS_HISTORY_FILE, [])
     
-    downloaded_ids = {item.get("note_id") for item in history if isinstance(item, dict) and item.get("success")}
+    downloaded_ids = {item.get("note_id") for item in history if isinstance(item, dict) and item.get("success") and item.get("path") and Path(item["path"]).exists()}
+    use_folders = media_folders_enabled()
     
     for idx, url in enumerate(urls):
         with _download_lock:
@@ -1540,17 +1533,20 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
             if task:
                 task["current"] = f"正在解析第 {idx + 1}/{len(urls)} 篇..."
                 
+        held_lock = None
         try:
             detail = client.get_note_detail(url)
-            author_nick = clean_filename(detail["author"]["nickname"]) or "未知博主"
-            pub_date = detail["publish_time"].split()[0]
+            held_lock = media_item_lock(XHS_DIR, "xhs", detail["note_id"])
+            held_lock.__enter__()
+            author_nick = detail["author"]["nickname"] or "未知博主"
             clean_title = clean_filename(detail["title"]) or detail["note_id"]
-            
-            note_dir = XHS_DIR / author_nick / f"{pub_date}_{clean_title}"
-            note_dir.mkdir(parents=True, exist_ok=True)
-
-            # 写入笔记文字内容（标题/正文/标签/数据），与媒体文件一同保存
-            text_size = write_note_text(note_dir, detail)
+            is_video = bool(detail["type"] == "视频" or detail.get("video") or detail.get("video_candidates"))
+            media_path = allocate_media_path(XHS_DIR, "xhs", detail["note_id"], author_nick,
+                                             detail.get("timestamp") or detail.get("publish_time"),
+                                             detail.get("title") or detail.get("desc"), album=not is_video,
+                                             use_folders=use_folders)
+            note_dir = media_path.parent if is_video else media_path
+            text_size = write_note_text(note_dir, detail, media_path.with_suffix(".txt").name if is_video else "文案.txt")
 
             with _download_lock:
                 task = _download_tasks.get(task_id)
@@ -1572,7 +1568,7 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
             if detail["type"] == "视频" or detail.get("video") or detail.get("video_candidates"):
                 candidates = detail.get("video_candidates") or ([detail["video"]] if detail.get("video") else [])
                 if candidates:
-                    save_file = note_dir / f"{clean_title}.mp4"
+                    save_file = media_path
                     last_download_err = None
                     video_ok = False
                     for v_url in candidates:
@@ -1618,8 +1614,18 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
                     image_items.append(item)
                     time.sleep(random.uniform(0.3, 0.8))
 
-            # 生成可直接打开的 HTML（引用本地已下载媒体）
-            total_size += write_note_html(note_dir, detail, video_file_name, image_items)
+            # Media directories contain only media; optional captions/HTML are controlled by settings.
+            if success:
+                if settings.get("save_xhs_html") is True:
+                    total_size += write_note_html(
+                        note_dir,
+                        detail,
+                        video_file_name,
+                        image_items,
+                        filename=media_path.with_suffix(".html").name if is_video else "index.html",
+                    )
+                finish_media(XHS_DIR, "xhs", detail["note_id"], media_path)
+                downloaded_ids.add(detail["note_id"])
                     
             with _download_lock:
                 task = _download_tasks.get(task_id)
@@ -1629,7 +1635,7 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
                         task["results"].append({
                             "title": detail["title"] or detail["note_id"],
                             "success": True,
-                            "path": str(note_dir),
+                            "path": str(media_path),
                             "watermarked": bool(detail.get("video_watermarked")),
                         })
                     else:
@@ -1645,7 +1651,7 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
                 "note_id": detail["note_id"],
                 "type": detail["type"],
                 "author": detail["author"]["nickname"],
-                "path": str(note_dir),
+                "path": str(media_path),
                 "size": total_size,
                 "time": time.time(),
                 "success": success,
@@ -1685,6 +1691,10 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
             })
             save_json(XHS_HISTORY_FILE, history)
             
+        finally:
+            if held_lock is not None:
+                held_lock.__exit__(None, None, None)
+
         if idx < len(urls) - 1:
             lognormal_sleep(avg_delay=5.0)
             

@@ -23,6 +23,7 @@ def print(*args, **kwargs):
 CA_KEY_PATH = DATA_DIR / "ca.key"
 CA_CERT_PATH = DATA_DIR / "ca.crt"
 CERTS_DIR = DATA_DIR / "certs"
+_LAST_CERT_INSTALL_ERROR = ""
 # mitmproxy 的配置目录:复用我们已生成并已被系统信任的 CA,
 # 避免 mitmproxy 自己另生成一张未受信任的 CA(那会导致握手失败 → 页面疯狂重刷)。
 MITM_CONFDIR = DATA_DIR / "mitm"
@@ -249,7 +250,23 @@ def _delete_all_matching_mac_certs(common_name: str = "Channels Interceptor CA")
         pass
 
 
+def get_last_cert_install_error() -> str:
+    """Return the most recent human-readable CA certificate installation failure."""
+    return _LAST_CERT_INSTALL_ERROR
+
+
+def _is_windows_admin() -> bool:
+    """Return True when the current Windows process has administrator privileges."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def install_system_cert(ca_cert_path):
+    global _LAST_CERT_INSTALL_ERROR
+    _LAST_CERT_INSTALL_ERROR = ""
     if check_cert_trusted(force=True):
         return True
 
@@ -282,24 +299,82 @@ def install_system_cert(ca_cert_path):
         except Exception as system_err:
             print(f"System keychain osascript failed: {system_err}")
 
-        return check_cert_trusted(force=True)
+        if not check_cert_trusted(force=True):
+            _LAST_CERT_INSTALL_ERROR = f"macOS 钥匙串未能自动信任证书，请双击 {ca_cert_path} 并在钥匙串访问中设为「始终信任」。"
+            return False
+        return True
     elif sys.platform == "win32":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        system32 = os.path.join(system_root, "System32")
+        certutil = os.path.join(system32, "certutil.exe")
+        env = os.environ.copy()
+        env["PATH"] = f"{system32}{os.pathsep}{system_root}"
+
+        # 1. 管理员权限优先静默写入 LocalMachine\Root，避免系统安全弹窗阻塞
+        if _is_windows_admin():
+            try:
+                subprocess.run(
+                    [certutil, "-f", "-addstore", "root", str(ca_cert_path)],
+                    capture_output=True, env=env, cwd=system32, timeout=20
+                )
+                if check_cert_trusted(force=True):
+                    return True
+            except Exception as admin_err:
+                print(f"Admin LocalMachine certutil install failed: {admin_err}")
+
+        # 2. 非管理员写入 CurrentUser\Root（Windows 会弹确认框，预留 45 秒供用户点击「是」）
+        certutil_failed = False
         try:
-            system_root = os.environ.get("SystemRoot", r"C:\Windows")
-            system32 = os.path.join(system_root, "System32")
-            certutil = os.path.join(system32, "certutil.exe")
-            env = os.environ.copy()
-            env["PATH"] = f"{system32}{os.pathsep}{system_root}"
-            # 向 CurrentUser/Root 导入自签名 CA 时，Windows 会弹出系统安全警告提示用户确认
-            # 不设 CREATE_NO_WINDOW 确保安全弹窗可见，预留 45 秒供用户点击确定
-            subprocess.run(
+            res = subprocess.run(
                 [certutil, "-f", "-addstore", "-user", "root", str(ca_cert_path)],
                 capture_output=True, env=env, cwd=system32, timeout=45
             )
+            if check_cert_trusted(force=True):
+                return True
+            certutil_failed = True
+            if res.returncode != 0:
+                print(f"certutil exited with {res.returncode}")
+        except subprocess.TimeoutExpired:
+            _LAST_CERT_INSTALL_ERROR = (
+                f"Windows 证书安全确认弹窗等待超时（45秒）。请在系统弹窗中点击「是」，"
+                f"或手动双击 {ca_cert_path} 安装至「当前用户 -> 受信任的根证书颁发机构」。"
+            )
+            print(f"Failed to install Win cert: {_LAST_CERT_INSTALL_ERROR}")
             return check_cert_trusted(force=True)
         except Exception as e:
-            print(f"Failed to install Win cert: {e}")
-            return check_cert_trusted(force=True)
+            certutil_failed = True
+            print(f"Failed to install Win cert via certutil: {e}")
+
+        # 3. 仅在 certutil 非超时失败时尝试 PowerShell Import-Certificate 回退
+        if certutil_failed:
+            ps_exe = os.path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")
+            if not os.path.exists(ps_exe):
+                ps_exe = "powershell"
+            ps_env = env.copy()
+            ps_env["WMT_CA_CERT"] = str(ca_cert_path)
+            try:
+                subprocess.run(
+                    [ps_exe, "-NoProfile", "-Command",
+                     "Import-Certificate -FilePath $env:WMT_CA_CERT -CertStoreLocation Cert:\\CurrentUser\\Root"],
+                    capture_output=True, env=ps_env, cwd=system32, timeout=45
+                )
+                if check_cert_trusted(force=True):
+                    return True
+            except subprocess.TimeoutExpired:
+                _LAST_CERT_INSTALL_ERROR = (
+                    f"Windows 证书安全确认弹窗等待超时（45秒）。请在系统弹窗中点击「是」，"
+                    f"或手动双击 {ca_cert_path} 安装至「当前用户 -> 受信任的根证书颁发机构」。"
+                )
+                print(f"Failed to install Win cert via PowerShell: {_LAST_CERT_INSTALL_ERROR}")
+                return check_cert_trusted(force=True)
+            except Exception as ps_err:
+                print(f"Failed to install Win cert via PowerShell: {ps_err}")
+
+        _LAST_CERT_INSTALL_ERROR = (
+            f"未能自动将 CA 证书安装到 Windows 根证书存储。请以管理员身份运行或手动双击 "
+            f"{ca_cert_path} 安装到「当前用户 -> 受信任的根证书颁发机构」。"
+        )
+        return check_cert_trusted(force=True)
     return False
 
 def uninstall_system_cert():

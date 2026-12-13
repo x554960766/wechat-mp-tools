@@ -22,6 +22,8 @@ import urllib3
 from pathlib import Path
 from flask import Blueprint, Response, jsonify, request
 
+from backend.media_output import (write_caption, allocate_media_path, named_media_stem,
+                                  media_item_lock, media_folders_enabled, finish_media, known_media_paths)
 from backend.config import DATA_DIR, OUTPUT_DIR, get_settings, load_json, save_json
 from backend.runtime import launch_chromium
 
@@ -165,25 +167,25 @@ def add_channels_history_item(title: str, item_type: str, file_path: str, size_b
         save_json(CHANNELS_HISTORY_FILE, history[:150])
 
 
-def sanitize_filename(desc: str, createtime: str, suffix: str = ".mp4") -> str:
-    """清理并生成合法的文件名"""
+def sanitize_filename(desc: str, createtime: str, suffix: str = ".mp4", author: str = "未知博主") -> str:
+    """清理并生成统一格式的合法文件名"""
     if not suffix:
         suffix = ".mp4"
     elif not suffix.startswith("."):
         suffix = "." + suffix
+    return named_media_stem(author, createtime, desc) + suffix
 
-    if desc:
-        clean = re.sub(r'[\\/:*?"<>|\r\n]', "", desc).strip()
-        if clean:
-            return clean[:120] + suffix
-    if createtime:
-        try:
-            from datetime import datetime
-            d = datetime.fromtimestamp(int(createtime))
-            return f"video_{d.strftime('%Y%m%d_%H%M%S')}{suffix}"
-        except Exception:
-            pass
-    return f"video{suffix}"
+
+def _media_identity(video_url, work_id="", files=None):
+    if work_id:
+        return str(work_id)
+    # Tokens can be missing; hash the full URL rather than merging different
+    # videos whose CDN URLs share /stodownload and differ only by query.
+    import hashlib
+    raw = str(video_url or "").strip()
+    if not raw and isinstance(files, list):
+        raw = "|".join(str(u).strip() for u in files if isinstance(u, str) and u.strip())
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _unique_filepath(directory: Path, filename: str) -> Path:
@@ -267,6 +269,11 @@ class _IPv4HTTPAdapter(requests.adapters.HTTPAdapter):
         }
 
 
+def _close_session(sess):
+    if sess is not None and hasattr(sess, "close"):
+        sess.close()
+
+
 def open_cdn_response(url: str, headers=None, stream: bool = True, timeout: int = 60):
     """直连 CDN 发起 GET 请求；遇 IPv6 TLS 证书/握手异常时自动回退 IPv4 重试。"""
     req_headers = headers or {
@@ -278,7 +285,7 @@ def open_cdn_response(url: str, headers=None, stream: bool = True, timeout: int 
     def _do_get(ipv4_only: bool):
         sess = requests.Session()
         sess.trust_env = False
-        if ipv4_only:
+        if ipv4_only and hasattr(sess, "mount"):
             adapter = _IPv4HTTPAdapter()
             sess.mount("https://", adapter)
             sess.mount("http://", adapter)
@@ -293,7 +300,7 @@ def open_cdn_response(url: str, headers=None, stream: bool = True, timeout: int 
             resp.raise_for_status()
             return sess, resp
         except Exception:
-            sess.close()
+            _close_session(sess)
             raise
 
     try:
@@ -511,7 +518,7 @@ def _do_cookie_acquisition():
 @channels_bp.route("/start_cookie_acquisition", methods=["POST"])
 def start_cookie_acquisition():
     """启动本地 Playwright 浏览器，引导用户登录腾讯元宝并自动截获 Cookie"""
-    global _cookie_thread, _cookie_task_started_at
+    global _cookie_task, _cookie_thread, _cookie_task_started_at
     data = request.get_json(silent=True) or {}
     force = bool(data.get("force"))
 
@@ -527,9 +534,8 @@ def start_cookie_acquisition():
             "error": None
         }
         _cookie_task_started_at = time.time()
-            
-    _cookie_thread = threading.Thread(target=_do_cookie_acquisition, daemon=True)
-    _cookie_thread.start()
+        _cookie_thread = threading.Thread(target=_do_cookie_acquisition, daemon=True)
+        _cookie_thread.start()
     return jsonify({"message": "已成功唤起本地浏览器，请在弹出的窗口中完成微信扫码登录..."})
 
 
@@ -803,6 +809,9 @@ def _stream_to_file_atomic(
                     pct = min(99, max(0, int(downloaded_bytes / total_size * 100))) if total_size > 0 else 0
                     progress_cb(pct, _format_size(downloaded_bytes), total_str, speed_str)
 
+        if downloaded_bytes <= 0 or not part_path.exists() or part_path.stat().st_size <= 0:
+            raise ValueError("未生成有效媒体文件")
+
         if decrypt_key:
             try:
                 key_val = int(decrypt_key)
@@ -824,8 +833,7 @@ def _stream_to_file_atomic(
                 pass
         raise
     finally:
-        if sess is not None:
-            sess.close()
+        _close_session(sess)
 
 
 def _download_channel_asset(
@@ -840,106 +848,153 @@ def _download_channel_asset(
     bgm_url: str = "",
     cancel_event=None,
     progress_cb=None,
+    author: str = "",
+    work_id: str = "",
+    use_folders=None,
 ):
-    """统一执行视频/封面/音频(MP3)/图文打包(.zip)下载与历史落盘。"""
-    channels_dir.mkdir(parents=True, exist_ok=True)
+    """统一执行视频/封面/音频(MP3)/图文打包(.zip)下载、统一命名与历史落盘。"""
+    if cancel_event and cancel_event.is_set():
+        raise _DownloadCancelled()
+
     kind = (item_kind or "").strip().lower()
     req_suffix = (suffix or "").strip().lower()
     if req_suffix and not req_suffix.startswith("."):
         req_suffix = "." + req_suffix
 
-    # 1. 图文合集打包下载（支持图片列表 + 可选 BGM）
     if kind == "picture" or (isinstance(files, list) and len(files) > 0):
-        img_urls = [u for u in (files or []) if isinstance(u, str) and u.strip()]
-        if not img_urls and video_url:
-            img_urls = [video_url]
-        filename = sanitize_filename(description, createtime, suffix=".zip")
-        filepath = _unique_filepath(channels_dir, filename)
-        part_zip = filepath.with_name(filepath.name + ".part")
+        mode = "picture"
+        ext = ".zip"
+        history_type = "图文"
+    elif kind == "cover" or req_suffix in (".jpg", ".jpeg", ".png", ".webp"):
+        mode = "cover"
+        ext = req_suffix if req_suffix in (".jpg", ".jpeg", ".png", ".webp") else ".jpg"
+        history_type = "封面"
+    elif kind == "mp3" or req_suffix == ".mp3":
+        mode = "mp3"
+        ext = ".mp3"
+        history_type = "音频"
+    else:
+        mode = "video"
+        ext = req_suffix or ".mp4"
+        history_type = "视频"
+
+    identity = _media_identity(video_url, work_id, files=files)
+    with media_item_lock(channels_dir, "channels", identity):
+        if cancel_event and cancel_event.is_set():
+            raise _DownloadCancelled()
+
+        channels_dir.mkdir(parents=True, exist_ok=True)
+        filepath = allocate_media_path(
+            channels_dir,
+            "channels",
+            identity,
+            author,
+            createtime,
+            description,
+            suffix=ext,
+            use_folders=use_folders,
+        )
+        if filepath in known_media_paths(channels_dir, "channels", identity, completed=True):
+            return filepath, history_type, True
+
         try:
-            with zipfile.ZipFile(part_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                total_items = len(img_urls) + (1 if bgm_url else 0)
-                for idx, img_u in enumerate(img_urls, 1):
-                    if cancel_event and cancel_event.is_set():
-                        raise _DownloadCancelled()
-                    sess, resp = open_cdn_response(img_u, stream=False, timeout=30)
-                    try:
-                        ct = (resp.headers.get("content-type") or "").lower()
-                        ext = ".png" if "png" in ct else (".webp" if "webp" in ct else ".jpg")
-                        zf.writestr(f"{idx:02d}{ext}", resp.content)
-                    finally:
-                        sess.close()
-                    if progress_cb and total_items:
-                        progress_cb(min(95, int(idx / total_items * 100)), f"{idx}/{total_items}", "", "")
-                if bgm_url:
-                    sess, resp = open_cdn_response(bgm_url, stream=False, timeout=30)
-                    try:
-                        zf.writestr("bgm.mp3", resp.content)
-                    finally:
-                        sess.close()
-            os.replace(part_zip, filepath)
-        except Exception:
-            if part_zip.exists():
+            # 1. 图文合集打包下载（支持图片列表 + 可选 BGM）
+            if mode == "picture":
+                img_urls = [u for u in (files or []) if isinstance(u, str) and u.strip()]
+                if not img_urls and video_url:
+                    img_urls = [video_url]
+                part_zip = filepath.with_name(filepath.name + ".part")
                 try:
-                    part_zip.unlink()
+                    with zipfile.ZipFile(part_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        total_items = len(img_urls) + (1 if bgm_url else 0)
+                        for idx, img_u in enumerate(img_urls, 1):
+                            if cancel_event and cancel_event.is_set():
+                                raise _DownloadCancelled()
+                            sess, resp = open_cdn_response(img_u, stream=False, timeout=30)
+                            try:
+                                ct = (resp.headers.get("content-type") or "").lower()
+                                img_ext = ".png" if "png" in ct else (".webp" if "webp" in ct else ".jpg")
+                                zf.writestr(f"{idx:02d}{img_ext}", resp.content)
+                            finally:
+                                _close_session(sess)
+                            if progress_cb and total_items:
+                                progress_cb(min(95, int(idx / total_items * 100)), f"{idx}/{total_items}", "", "")
+                        if bgm_url:
+                            sess, resp = open_cdn_response(bgm_url, stream=False, timeout=30)
+                            try:
+                                zf.writestr("bgm.mp3", resp.content)
+                            finally:
+                                _close_session(sess)
+                    os.replace(part_zip, filepath)
+                except Exception:
+                    if part_zip.exists():
+                        try:
+                            part_zip.unlink()
+                        except OSError:
+                            pass
+                    raise
+            # 2. 封面图片下载（禁用 ISAAC-64 XOR 解密）
+            elif mode == "cover":
+                _stream_to_file_atomic(
+                    video_url, filepath, decrypt_key=None, cancel_event=cancel_event, progress_cb=progress_cb
+                )
+            # 3. 音频 MP3 提取（下载视频后由 ffmpeg 转码并删除临时 MP4）
+            elif mode == "mp3":
+                ffmpeg_bin = shutil.which("ffmpeg")
+                if not ffmpeg_bin:
+                    raise RuntimeError("提取 MP3 音频需要系统安装 ffmpeg")
+                tmp_mp4 = filepath.with_suffix(".tmp.mp4")
+                part_mp3 = filepath.with_name(filepath.name + ".part")
+                try:
+                    _stream_to_file_atomic(
+                        video_url, tmp_mp4, decrypt_key=decrypt_key, cancel_event=cancel_event, progress_cb=progress_cb
+                    )
+                    subprocess.run(
+                        [ffmpeg_bin, "-y", "-i", str(tmp_mp4), "-vn", "-acodec", "libmp3lame", "-q:a", "2", str(part_mp3)],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=120,
+                    )
+                    os.replace(part_mp3, filepath)
+                finally:
+                    for p in (tmp_mp4, part_mp3):
+                        if p.exists():
+                            try:
+                                p.unlink()
+                            except OSError:
+                                pass
+            # 4. 默认视频下载
+            else:
+                _stream_to_file_atomic(
+                    video_url, filepath, decrypt_key=decrypt_key, cancel_event=cancel_event, progress_cb=progress_cb
+                )
+
+            size_bytes = filepath.stat().st_size if filepath.exists() else 0
+            if size_bytes <= 0:
+                raise ValueError("未生成有效媒体文件")
+        except Exception:
+            if filepath.exists():
+                try:
+                    if filepath.stat().st_size == 0:
+                        filepath.unlink()
                 except OSError:
                     pass
             raise
-        history_type = "图文"
-    # 2. 封面图片下载（禁用 ISAAC-64 XOR 解密）
-    elif kind == "cover" or req_suffix in (".jpg", ".jpeg", ".png", ".webp"):
-        ext = req_suffix if req_suffix in (".jpg", ".jpeg", ".png", ".webp") else ".jpg"
-        filename = sanitize_filename(description, createtime, suffix=ext)
-        filepath = _unique_filepath(channels_dir, filename)
-        _stream_to_file_atomic(video_url, filepath, decrypt_key=None, cancel_event=cancel_event, progress_cb=progress_cb)
-        history_type = "封面"
-    # 3. 音频 MP3 提取（下载视频后由 ffmpeg 转码并删除临时 MP4）
-    elif kind == "mp3" or req_suffix == ".mp3":
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if not ffmpeg_bin:
-            raise RuntimeError("提取 MP3 音频需要系统安装 ffmpeg")
-        filename = sanitize_filename(description, createtime, suffix=".mp3")
-        filepath = _unique_filepath(channels_dir, filename)
-        tmp_mp4 = filepath.with_suffix(".tmp.mp4")
-        part_mp3 = filepath.with_name(filepath.name + ".part")
+
+        finish_media(channels_dir, "channels", identity, filepath)
         try:
-            _stream_to_file_atomic(video_url, tmp_mp4, decrypt_key=decrypt_key, cancel_event=cancel_event, progress_cb=progress_cb)
-            subprocess.run(
-                [ffmpeg_bin, "-y", "-i", str(tmp_mp4), "-vn", "-acodec", "libmp3lame", "-q:a", "2", str(part_mp3)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=120,
-            )
-            os.replace(part_mp3, filepath)
-        finally:
-            for p in (tmp_mp4, part_mp3):
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-        history_type = "音频"
-    # 4. 默认视频下载
-    else:
-        ext = req_suffix or ".mp4"
-        filename = sanitize_filename(description, createtime, suffix=ext)
-        filepath = _unique_filepath(channels_dir, filename)
-        _stream_to_file_atomic(video_url, filepath, decrypt_key=decrypt_key, cancel_event=cancel_event, progress_cb=progress_cb)
-        history_type = "视频"
+            add_channels_history_item(description or filepath.name, history_type, str(filepath), size_bytes)
+            write_caption(filepath.with_suffix(".txt"), description)
+        except Exception as eh:
+            print(f"写入视频号专属下载历史记录失败: {eh}")
 
-    try:
-        size_bytes = filepath.stat().st_size
-        add_channels_history_item(description or filepath.name, history_type, str(filepath), size_bytes)
-    except Exception as eh:
-        print(f"写入视频号专属下载历史记录失败: {eh}")
-
-    return filepath, history_type
+        return filepath, history_type, False
 
 
 @channels_bp.route("/download", methods=["POST"])
 def download_video():
-    """在后端下载并自动解密视频/封面/音频/图文到本地下载目录"""
+    """在后端下载并自动解密视频/封面/音频/图文到本地下载目录（与异步接口共享命名与保存语义）"""
     data = request.get_json() or {}
     video_url = str(data.get("url") if data.get("url") is not None else "").strip()
     description = str(data.get("description") or data.get("filename") or "").strip()
@@ -949,6 +1004,9 @@ def download_video():
     item_kind = str(data.get("type") or "").strip()
     files = data.get("files") if isinstance(data.get("files"), list) else None
     bgm_url = str(data.get("bgm_url") or data.get("bgmUrl") or "").strip()
+    author = str(data.get("author") or data.get("nickname") or "")
+    work_id = data.get("work_id") or data.get("id") or ""
+    use_folders = data["use_folders"] if isinstance(data.get("use_folders"), bool) else media_folders_enabled()
 
     if not video_url and not files:
         return jsonify({"error": "下载链接不能为空"}), 400
@@ -958,7 +1016,7 @@ def download_video():
     channels_dir = base_download_dir / "channels"
 
     try:
-        filepath, history_type = _download_channel_asset(
+        filepath, history_type, skipped = _download_channel_asset(
             channels_dir=channels_dir,
             video_url=video_url,
             description=description,
@@ -968,14 +1026,20 @@ def download_video():
             item_kind=item_kind,
             files=files,
             bgm_url=bgm_url,
+            author=author,
+            work_id=work_id,
+            use_folders=use_folders,
         )
-        return jsonify({
+        payload = {
             "success": True,
             "message": f"{history_type}下载成功",
             "path": str(filepath),
             "filename": filepath.name,
-            "directory": str(channels_dir),
-        })
+            "directory": str(filepath.parent),
+        }
+        if skipped:
+            payload["skipped"] = True
+        return jsonify(payload)
     except Exception as e:
         return jsonify({"error": f"下载失败: {str(e)}"}), 500
 
@@ -1237,24 +1301,38 @@ def add_author_video(username):
 @channels_bp.route("/proxy/status", methods=["GET"])
 def get_proxy_status():
     """获取代理服务运行状态与证书信任状态"""
-    from backend.mitm_proxy import ProxyManager, check_cert_trusted
+    from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted
     manager = ProxyManager.get_instance()
     return jsonify({
         "proxy_running": manager.running,
         "cert_installed": check_cert_trusted(),
-        "proxy_port": manager.port
+        "proxy_port": manager.port,
+        "cert_path": str(CA_CERT_PATH),
     })
 
 
 @channels_bp.route("/proxy/start", methods=["POST"])
 def start_proxy_server():
     """启动本地拦截代理服务"""
-    from backend.mitm_proxy import ProxyManager
+    from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted, get_last_cert_install_error
     manager = ProxyManager.get_instance()
     try:
         success = manager.start()
         if success:
-            return jsonify({"message": "同步代理服务已成功启动，系统代理已设置", "running": True})
+            cert_ok = check_cert_trusted()
+            payload = {
+                "message": "同步代理服务已成功启动，系统代理已设置",
+                "running": True,
+                "cert_installed": cert_ok,
+                "cert_path": str(CA_CERT_PATH),
+                "download_url": "/api/channels/proxy/download-cert",
+            }
+            if not cert_ok:
+                payload["warning"] = (
+                    get_last_cert_install_error()
+                    or f"CA 证书尚未被系统信任，请手动下载或双击 {CA_CERT_PATH} 安装到「受信任的根证书颁发机构」。"
+                )
+            return jsonify(payload)
         else:
             return jsonify({"error": "启动同步代理服务失败，端口可能被占用"}), 500
     except Exception as ex:
@@ -1273,13 +1351,21 @@ def stop_proxy_server():
 @channels_bp.route("/proxy/install-cert", methods=["POST"])
 def force_install_cert():
     """生成并安装/信任 CA 证书"""
-    from backend.mitm_proxy import install_system_cert, ensure_ca_certificates
+    from backend.mitm_proxy import install_system_cert, ensure_ca_certificates, get_last_cert_install_error
     _, ca_cert_path = ensure_ca_certificates()
     success = install_system_cert(ca_cert_path)
     if success:
         return jsonify({"message": "证书安装/信任成功"})
     else:
-        return jsonify({"error": "证书安装失败，请检查系统权限后重试"}), 500
+        detail = (
+            get_last_cert_install_error()
+            or f"证书安装失败，请检查系统权限，或手动下载/双击 {ca_cert_path} 安装到「受信任的根证书颁发机构」。"
+        )
+        return jsonify({
+            "error": detail,
+            "cert_path": str(ca_cert_path),
+            "download_url": "/api/channels/proxy/download-cert",
+        }), 500
 
 
 @channels_bp.route("/proxy/uninstall-cert", methods=["POST"])
@@ -1545,6 +1631,9 @@ def _do_async_download_video(
     description,
     createtime,
     decrypt_key,
+    author="",
+    work_id="",
+    use_folders=None,
     suffix="",
     item_kind="",
     files=None,
@@ -1574,7 +1663,7 @@ def _do_async_download_video(
                 _download_tasks[task_id]["speed"] = speed
 
     try:
-        filepath, _ = _download_channel_asset(
+        filepath, _, skipped = _download_channel_asset(
             channels_dir=channels_dir,
             video_url=video_url,
             description=description,
@@ -1586,16 +1675,22 @@ def _do_async_download_video(
             bgm_url=bgm_url,
             cancel_event=cancel_event,
             progress_cb=_on_progress,
+            author=author,
+            work_id=work_id,
+            use_folders=use_folders,
         )
+        result = {
+            "path": str(filepath),
+            "filename": filepath.name,
+            "directory": str(filepath.parent),
+        }
+        if skipped:
+            result["skipped"] = True
         with _download_tasks_lock:
             if task_id in _download_tasks:
                 _download_tasks[task_id]["status"] = "success"
                 _download_tasks[task_id]["progress"] = 100
-                _download_tasks[task_id]["result"] = {
-                    "path": str(filepath),
-                    "filename": filepath.name,
-                    "directory": str(channels_dir),
-                }
+                _download_tasks[task_id]["result"] = result
     except _DownloadCancelled:
         with _download_tasks_lock:
             if task_id in _download_tasks:
@@ -1620,6 +1715,9 @@ def start_download_video_async():
     item_kind = str(data.get("type") or "").strip()
     files = data.get("files") if isinstance(data.get("files"), list) else None
     bgm_url = str(data.get("bgm_url") or data.get("bgmUrl") or "").strip()
+    author = str(data.get("author") or data.get("nickname") or "")
+    work_id = data.get("work_id") or data.get("id") or ""
+    use_folders = data["use_folders"] if isinstance(data.get("use_folders"), bool) else media_folders_enabled()
 
     if not video_url and not files:
         return jsonify({"error": "下载链接不能为空"}), 400
@@ -1642,7 +1740,20 @@ def start_download_video_async():
 
     thread = threading.Thread(
         target=_do_async_download_video,
-        args=(task_id, video_url, description, createtime, decrypt_key, suffix, item_kind, files, bgm_url),
+        args=(
+            task_id,
+            video_url,
+            description,
+            createtime,
+            decrypt_key,
+            author,
+            work_id,
+            use_folders,
+            suffix,
+            item_kind,
+            files,
+            bgm_url,
+        ),
         daemon=True
     )
     thread.start()

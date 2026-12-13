@@ -14,6 +14,7 @@ import threading
 import shutil
 import subprocess
 import logging
+import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone
@@ -944,22 +945,37 @@ def resolve_canonical_short_url(url: str, review_id: str = "") -> str:
 
     # 2. 调用微信读书接口通过 URL 查询 reviewId
     try:
-        from backend.account_pool import borrow_weread_session, get_weread_session
+        from backend.account_pool import account_pool, borrow_weread_session, get_weread_session
         acc_id, vid, tok, h = borrow_weread_session()
         s = get_weread_session()
-        res = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": [url]}, headers=h, timeout=6).json()
-        for item in res.get("reviewIds", []):
-            rid = item.get("reviewId", "")
-            sid = short_id_from_review_id(rid)
-            if sid:
-                resolved = f"https://mp.weixin.qq.com/s/{sid}"
-                _cache_canonical_url(cache_key, resolved)
-                return resolved
+        resp = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": [url]}, headers=h, timeout=6)
+        if getattr(resp, "status_code", None) == 401:
+            account_pool.refresh_account(acc_id)
+            acc_id, vid, tok, h = borrow_weread_session()
+            resp = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": [url]}, headers=h, timeout=6)
+        if getattr(resp, "status_code", 200) == 200:
+            res = resp.json()
+            for item in res.get("reviewIds", []):
+                rid = item.get("reviewId", "")
+                sid = short_id_from_review_id(rid)
+                if sid:
+                    resolved = f"https://mp.weixin.qq.com/s/{sid}"
+                    _cache_canonical_url(cache_key, resolved)
+                    return resolved
     except Exception as e:
         logger.debug(f"[ShortURL] 解析推文短链异常: {e}")
 
-    _cache_canonical_url(cache_key, url)
+    if "__biz=" not in url:
+        _cache_canonical_url(cache_key, url)
     return url
+
+
+def _supports_brotli() -> bool:
+    """检查当前运行环境是否安装了 brotli / brotlicffi 解码库。"""
+    return (
+        importlib.util.find_spec("brotli") is not None
+        or importlib.util.find_spec("brotlicffi") is not None
+    )
 
 
 def get_wechat_mobile_headers() -> dict:
@@ -976,12 +992,13 @@ def get_wechat_mobile_headers() -> dict:
         f"AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome_ver} Mobile Safari/537.36 "
         f"{mmweb} MMWEBID/1000 MicroMessenger/{ver} NetType/WIFI Language/zh_CN ABI/arm64"
     )
+    accept_encoding = "gzip, deflate, br" if _supports_brotli() else "gzip, deflate"
     return {
         "User-Agent": ua,
         "X-Requested-With": "com.tencent.mm",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Encoding": accept_encoding,
         "Referer": "https://mp.weixin.qq.com/",
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
@@ -996,15 +1013,35 @@ def check_wechat_risk_control(html: str, final_url: str = "") -> tuple[bool, str
         return True, "页面内容为空"
     if 'wappoc_appmsgcaptcha' in (final_url or "") or 'wappoc_appmsgcaptcha' in html:
         return True, "微信验证码拦截 (wappoc_appmsgcaptcha)"
-    if "当前环境异常，完成验证后即可继续访问" in html:
+    if 'secitptpage/verify' in (final_url or "") or 'secitptpage/verify' in html:
+        return True, "微信安全验证拦截 (secitptpage/verify)"
+    if "当前环境异常，完成验证后即可继续访问" in html or "当前环境异常" in html or "完成验证后即可继续访问" in html:
         return True, "当前环境异常，需完成安全验证"
     if "未知错误，请稍后再试" in html:
         return True, "未知错误，请稍后再试"
     if "你暂无权限查看此页面内容" in html:
         return True, "你暂无权限查看此页面内容"
-    if "操作频繁，请稍后再试" in html:
+    if "操作频繁，请稍后再试" in html or "访问过于频繁" in html:
         return True, "操作频繁，请稍后再试"
     return False, ""
+
+
+def _is_permanent_article_error_html(raw_html: str) -> bool:
+    """判断页面是否为作者删除、违规屏蔽或链接过期等永久性不可见状态。"""
+    if not raw_html:
+        return False
+    return any(
+        kw in raw_html
+        for kw in (
+            "内容已被作者删除",
+            "已被作者删除",
+            "该内容暂时无法查看",
+            "此内容因违规无法查看",
+            "此内容无法查看",
+            "链接已过期",
+            'id="app"',
+        )
+    )
 
 
 def fetch_via_weread_content(review_id: str) -> tuple[str, bool]:
@@ -1015,14 +1052,16 @@ def fetch_via_weread_content(review_id: str) -> tuple[str, bool]:
         from backend.account_pool import borrow_weread_session, get_weread_session
         acc_id, vid, tok, h = borrow_weread_session()
         s = get_weread_session()
+        cookie_str = h.get("Cookie") or (f"wr_vid={vid}; wr_skey={tok}" if vid and tok else "")
         web_h = {
-            "Cookie": h.get("Cookie", ""),
-            "User-Agent": h.get("User-Agent", ""),
+            "Cookie": cookie_str,
+            "User-Agent": DEFAULT_HEADERS.get("User-Agent", ""),
             "Referer": "https://weread.qq.com/",
             "Origin": "https://weread.qq.com",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         }
+        s.cookies.clear()
         resp = s.get(
             "https://weread.qq.com/web/mp/content",
             params={"reviewId": review_id},
@@ -1033,8 +1072,9 @@ def fetch_via_weread_content(review_id: str) -> tuple[str, bool]:
             html = resp.text
             if 'id="js_content"' in html or 'class="rich_media_content"' in html:
                 return html, True
+        logger.warning("[WeRead Content] review_id=%s 返回 status=%s 或缺少正文", review_id, resp.status_code)
     except Exception as e:
-        logger.debug(f"[WeRead Content] 通过 review_id={review_id} 拉取全文失败: {e}")
+        logger.warning("[WeRead Content] 通过 review_id=%s 拉取全文失败: %s", review_id, e)
     return "", False
 
 
@@ -1147,17 +1187,29 @@ def fetch_wechat_article_html(url: str, review_id: str = "") -> tuple[str, str, 
                 final_url = resp.url if hasattr(resp, "url") else target_url
                 is_risk, reason = check_wechat_risk_control(raw_html, final_url)
                 if not is_risk:
-                    report_proxy_status(proxy_url, success=True)
-                    return raw_html, final_url, ""
+                    has_content = (
+                        'id="js_content"' in raw_html
+                        or 'id="js_article"' in raw_html
+                        or 'picture_page_info_list' in raw_html
+                    )
+                    if has_content or _is_permanent_article_error_html(raw_html):
+                        report_proxy_status(proxy_url, success=True)
+                        return raw_html, final_url, ""
+                    http_error = "页面缺少正文或未能完整解析"
+                    report_proxy_status(proxy_url, success=False)
+                    logger.warning("[Fetcher] HTTP 抓取失败 url=%s error=%s", target_url, http_error)
                 else:
                     http_error = reason
                     report_proxy_status(proxy_url, success=False)
+                    logger.warning("[Fetcher] HTTP 抓取失败 url=%s error=%s", target_url, http_error)
             else:
                 http_error = f"HTTP {resp.status_code}"
                 report_proxy_status(proxy_url, success=False)
+                logger.warning("[Fetcher] HTTP 抓取失败 url=%s error=%s", target_url, http_error)
         except Exception as e:
             http_error = str(e)
             report_proxy_status(proxy_url, success=False)
+            logger.warning("[Fetcher] HTTP 抓取失败 url=%s error=%s", target_url, http_error)
 
     # 微信读书官方正文通道
     if review_id:
@@ -1172,6 +1224,15 @@ def fetch_wechat_article_html(url: str, review_id: str = "") -> tuple[str, str, 
     if browser_html:
         return browser_html, chosen_url, ""
 
+    if browser_error:
+        logger.warning("[Fetcher] 无头浏览器兜底失败 url=%s error=%s", chosen_url, browser_error)
+
+    if http_error and browser_error and "playwright" in browser_error.lower():
+        return (
+            "",
+            clean_orig_url,
+            f"{http_error}（无头浏览器兜底不可用：精简镜像未安装 Chromium，可配置代理或使用 INSTALL_BROWSERS=1 重建镜像）",
+        )
     return "", clean_orig_url, http_error or browser_error or "抓取文章失败"
 
 

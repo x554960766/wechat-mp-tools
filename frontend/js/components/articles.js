@@ -143,6 +143,7 @@ const ArticlesPage = {
                         <span id="download-scanned-wrap" style="display: none;">已扫描: <strong id="download-scanned">0</strong></span>
                     </div>
                     <div id="download-stop-reason" style="display: none; margin-top: 8px; color: var(--text-muted); font-size: 0.85rem;"></div>
+                    <div id="download-errors" style="display: none; margin-top: 10px;"></div>
                     <div id="download-note" style="margin-top: 12px; color: var(--text-muted); font-size: 0.85rem;">
                         下载完成后可在“下载历史”中查看文件列表。
                     </div>
@@ -833,6 +834,40 @@ const ArticlesPage = {
         document.getElementById('download-progress-section').scrollIntoView({ behavior: 'smooth' });
         const cancelBtn = document.getElementById('btn-cancel-download');
         if (cancelBtn) cancelBtn.style.display = 'inline-flex';
+        const errorsEl = document.getElementById('download-errors');
+        if (errorsEl) {
+            errorsEl.style.display = 'none';
+            errorsEl.replaceChildren();
+        }
+    },
+
+    renderDownloadErrors(errorsEl, results) {
+        if (!errorsEl) return [];
+        const failedItems = (Array.isArray(results) ? results : []).filter(r => r && r.success === false);
+        if (failedItems.length === 0) {
+            errorsEl.style.display = 'none';
+            errorsEl.replaceChildren();
+            return failedItems;
+        }
+        const box = document.createElement('div');
+        box.style.cssText = 'padding: 8px 12px; border-radius: 6px; background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.25); font-size: 0.85rem; color: #b91c1c; max-height: 180px; overflow-y: auto;';
+        const titleEl = document.createElement('div');
+        titleEl.style.fontWeight = '600';
+        titleEl.style.marginBottom = '4px';
+        const shown = failedItems.slice(-20);
+        titleEl.textContent = failedItems.length > 20
+            ? `失败详情（共 ${failedItems.length} 篇，显示最近 20 条）：`
+            : `失败详情（${failedItems.length} 篇）：`;
+        box.appendChild(titleEl);
+        shown.forEach(item => {
+            const row = document.createElement('div');
+            row.style.lineHeight = '1.5';
+            row.textContent = `• ${item.title || '未命名文章'}：${item.error || '未知错误'}`;
+            box.appendChild(row);
+        });
+        errorsEl.replaceChildren(box);
+        errorsEl.style.display = 'block';
+        return failedItems;
     },
 
     startProgressPolling() {
@@ -883,14 +918,30 @@ const ArticlesPage = {
             reasonEl.textContent = task.stop_reason ? `停止原因：${task.stop_reason}` : '';
         }
 
+        const failedItems = this.renderDownloadErrors(document.getElementById('download-errors'), task.results);
+
         const badge = document.getElementById('download-status-badge');
         if (task.status === 'completed') {
-            badge.className = 'badge badge-success';
-            badge.textContent = '已完成';
-            Toast.success(`下载完成！成功 ${completed} 篇，失败 ${failed} 篇`);
+            if (completed === 0 && failed > 0) {
+                badge.className = 'badge badge-error';
+                badge.textContent = '下载失败';
+                const firstErr = failedItems[0]?.error || '未知错误';
+                Toast.error(`下载失败（${failed} 篇）：${firstErr}`);
+            } else if (completed > 0 && failed > 0) {
+                badge.className = 'badge badge-warning';
+                badge.textContent = '部分失败';
+                Toast.warning(`下载完成：成功 ${completed} 篇，失败 ${failed} 篇`);
+            } else {
+                badge.className = 'badge badge-success';
+                badge.textContent = '已完成';
+                Toast.success(`下载完成！成功 ${completed} 篇，失败 ${failed} 篇`);
+            }
         } else if (task.status === 'failed') {
             badge.className = 'badge badge-error';
             badge.textContent = '失败';
+            if (task.stop_reason) {
+                Toast.error(`下载任务失败：${task.stop_reason}`);
+            }
         } else if (task.status === 'cancelled') {
             badge.className = 'badge badge-warning';
             badge.textContent = '已停止';
@@ -910,7 +961,11 @@ const ArticlesPage = {
 
         const note = document.getElementById('download-note');
         if (note && task.status === 'completed') {
-            note.innerHTML = '下载完成。请到 <a href="#history" style="color: var(--primary); text-decoration: none;">下载历史</a> 查看文件列表。';
+            if (completed > 0) {
+                note.innerHTML = '下载完成。请到 <a href="#history" style="color: var(--primary); text-decoration: none;">下载历史</a> 查看文件列表。';
+            } else {
+                note.textContent = '下载未成功，请根据上方失败原因检查账号状态、网络代理或容器配置后重试。';
+            }
         }
     },
 

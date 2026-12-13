@@ -304,8 +304,13 @@ const ChannelsLoginPage = {
                 Toast.success('同步助手及系统代理已成功关闭');
             } else {
                 Toast.info('正在启动服务，请注意系统弹窗并允许证书安装...');
-                await API.channels.startProxy();
-                Toast.success('同步助手启动成功！已配置系统代理');
+                const res = await API.channels.startProxy();
+                if (res && res.cert_installed === false) {
+                    Toast.warning(res.warning || '代理已启动，但 CA 证书尚未受信任，请手动导入证书');
+                    this.showManualCertGuide(res.cert_path, res.warning);
+                } else {
+                    Toast.success('同步助手启动成功！已配置系统代理');
+                }
             }
             await this.checkProxyStatus();
         } catch (err) {
@@ -326,9 +331,36 @@ const ChannelsLoginPage = {
             await this.checkProxyStatus();
         } catch (err) {
             Toast.error('安装证书失败: ' + err.message);
+            this.showManualCertGuide(err?.data?.cert_path, err?.message);
         } finally {
             if (installBtn) installBtn.disabled = false;
         }
+    },
+
+    showManualCertGuide(certPath = '', reason = '') {
+        const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const pathBlock = certPath
+            ? `<div style="margin:8px 0;padding:8px 10px;background:var(--bg-tertiary,#f5f5f7);border-radius:6px;font-family:monospace;font-size:12px;word-break:break-all;">证书本地路径: ${esc(certPath)}</div>`
+            : '';
+        Modal.open({
+            title: '🛡️ 手动安装 CA 根证书',
+            content: `
+                <div style="font-size:0.9rem;line-height:1.65;color:var(--text-secondary);">
+                    ${reason ? `<p style="color:var(--error,#d93025);margin-bottom:10px;">${esc(reason)}</p>` : ''}
+                    ${pathBlock}
+                    <p><strong>Windows 安装步骤：</strong></p>
+                    <ol style="padding-left:18px;margin:6px 0 12px;">
+                        <li>点击下方按钮下载 <code>ca.crt</code>（或直接双击上面的本地路径文件）。</li>
+                        <li>选择「安装证书」→「当前用户」→「将所有的证书都放入下列存储」→ 浏览选择「<strong>受信任的根证书颁发机构</strong>」。</li>
+                        <li>在系统安全警告弹窗中点击「是」，完成后重新点击刷新状态即可。</li>
+                    </ol>
+                    <p><strong>macOS 安装步骤：</strong>双击 <code>ca.crt</code> 导入「登录」钥匙串，并在「钥匙串访问」中将其信任设置改为「始终信任」。</p>
+                    <div style="margin-top:14px;">
+                        <a class="btn btn-primary" href="/api/channels/proxy/download-cert" download="ca.crt">⬇️ 下载 ca.crt 证书手动安装</a>
+                    </div>
+                </div>
+            `
+        });
     },
 
     async uninstallCert() {

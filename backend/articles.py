@@ -209,7 +209,7 @@ def _resolve_review_info(review_id: str, headers: dict) -> dict:
                 doc_url = normalize_wechat_short_url(f"https://mp.weixin.qq.com/s/{orig_id}")
             else:
                 doc_url = normalize_wechat_short_url(mp_info.get("doc_url", ""))
-            if doc_url:
+            if doc_url and (not info["doc_url"] or ("/s/" in doc_url and "__biz=" not in doc_url)):
                 info["doc_url"] = doc_url
 
             c_time = (
@@ -1722,6 +1722,12 @@ def delete_history_item(index):
     return jsonify({"message": msg, "file_status": file_status})
 
 
+def _safe_account_dirname(name: str) -> str:
+    """清理公众号目录名，移除非法路径字符及首尾点号，防止路径穿越或创建失败。"""
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", str(name or "").strip()).strip(". ")
+    return cleaned or "unknown"
+
+
 def _do_batch_download(task_id: str, articles: list, account_name: str):
     """执行批量下载（后台线程）"""
     from backend.downloader import download_single_article
@@ -1730,13 +1736,13 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
     delay = settings.get("request_delay", 0.8)
     max_retries = settings.get("max_retries", 3)
 
-    download_dir = Path(settings.get("download_dir") or str(OUTPUT_DIR))
-    out_dir = download_dir / account_name
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     history = load_json(DOWNLOAD_HISTORY_FILE, [])
 
     try:
+        download_dir = Path(settings.get("download_dir") or str(OUTPUT_DIR))
+        out_dir = download_dir / _safe_account_dirname(account_name)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
         for i, article in enumerate(articles):
             with _download_lock:
                 task = _download_tasks.get(task_id, {})
@@ -1755,6 +1761,7 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
                 _download_tasks[task_id]["current"] = f"正在下载第 {i+1} 篇..."
 
             if not link:
+                print(f"[_do_batch_download] task={task_id} 跳过无链接文章: title={title!r}", flush=True)
                 with _download_lock:
                     _download_tasks[task_id]["failed"] += 1
                     _download_tasks[task_id]["results"].append({
@@ -1775,7 +1782,12 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
                         break
                     error_msg = result.get("error", "未知错误")
                 except Exception as e:
-                    error_msg = str(e)
+                    error_msg = f"{type(e).__name__}: {e}"
+                print(
+                    f"[_do_batch_download] task={task_id} 第 {attempt}/{max_retries} 次失败: "
+                    f"title={title!r} url={link} error={error_msg}",
+                    flush=True,
+                )
                 if attempt < max_retries:
                     # 指数退避 + 抖动，避免失败后齐步重试形成尖峰
                     sleep_backoff(attempt, base=1.0, cap=8.0)
@@ -1793,6 +1805,11 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
                         "title": title, "success": True, "path": downloaded_path or str(out_dir / title)
                     })
                 else:
+                    print(
+                        f"[_do_batch_download] task={task_id} 最终下载失败: "
+                        f"title={title!r} url={link} error={error_msg}",
+                        flush=True,
+                    )
                     _download_tasks[task_id]["failed"] += 1
                     _download_tasks[task_id]["current"] = f"下载失败：{title}"
                     _download_tasks[task_id]["results"].append({
@@ -1845,7 +1862,10 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
             task["end_time"] = time.time()
     except Exception as e:
         print(f"[_do_batch_download] 异常: {e}", flush=True)
-        save_json(DOWNLOAD_HISTORY_FILE, history)
+        try:
+            save_json(DOWNLOAD_HISTORY_FILE, history)
+        except Exception as save_err:
+            print(f"[_do_batch_download] 保存历史失败: {save_err}", flush=True)
         with _download_lock:
             task = _download_tasks.get(task_id, {})
             task["status"] = "failed"
@@ -1863,7 +1883,7 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
     settings = get_settings()
     max_retries = settings.get("max_retries", 3)
     download_dir = Path(settings.get("download_dir") or str(OUTPUT_DIR))
-    out_dir = download_dir / account_name
+    out_dir = download_dir / _safe_account_dirname(account_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     link = normalize_wechat_short_url(article.get("link", ""))
@@ -1874,6 +1894,7 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
         _download_tasks[task_id]["current"] = title
 
     if not link:
+        print(f"[_download_article_into_task] task={task_id} 跳过无链接文章: title={title!r}", flush=True)
         with _download_lock:
             _download_tasks[task_id]["failed"] += 1
             _download_tasks[task_id]["results"].append({
@@ -1892,7 +1913,12 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
                 break
             error_msg = result.get("error", "未知错误")
         except Exception as e:
-            error_msg = str(e)
+            error_msg = f"{type(e).__name__}: {e}"
+        print(
+            f"[_download_article_into_task] task={task_id} 第 {attempt}/{max_retries} 次失败: "
+            f"title={title!r} url={link} error={error_msg}",
+            flush=True,
+        )
         if attempt < max_retries:
             # 指数退避 + 抖动，避免失败后齐步重试形成尖峰
             sleep_backoff(attempt, base=1.0, cap=8.0)
@@ -1908,6 +1934,11 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
                 "title": title, "account": account_name, "success": True, "path": downloaded_path or str(out_dir / title)
             })
         else:
+            print(
+                f"[_download_article_into_task] task={task_id} 最终下载失败: "
+                f"title={title!r} url={link} error={error_msg}",
+                flush=True,
+            )
             _download_tasks[task_id]["failed"] += 1
             _download_tasks[task_id]["results"].append({
                 "title": title, "account": account_name, "success": False, "error": error_msg
