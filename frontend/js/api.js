@@ -7,6 +7,7 @@ const API = {
 
     async request(url, options = {}) {
         const { method = 'GET', body = null, showError = true } = options;
+        if(method==='POST' && /^\/api\/(douyin|kuaishou|xhs|bilibili|channels)\/.*(download|queue)/.test(url) && typeof LinkWorkspace!=='undefined') await LinkWorkspace.preferenceWrite;
 
         const fetchOptions = {
             method,
@@ -229,8 +230,8 @@ const API = {
     // ── WeChat Channels API ──────────────────────────
     channels: {
         fetchVideoProfile(url) { return API.post('/api/channels/fetch_video_profile', { url }); },
-        download(url, description, createtime, decryptKey = null) { return API.post('/api/channels/download', { url, description, createtime, decrypt_key: decryptKey }); },
-        downloadAsync(url, description, createtime, decryptKey = null) { return API.post('/api/channels/download/start', { url, description, createtime, decrypt_key: decryptKey }); },
+        download(url, description, createtime, decryptKey = null, metadata = {}) { return API.post('/api/channels/download', { url, description, createtime, decrypt_key: decryptKey, ...metadata }); },
+        downloadAsync(url, description, createtime, decryptKey = null, metadata = {}) { return API.post('/api/channels/download/start', { url, description, createtime, decrypt_key: decryptKey, ...metadata }); },
         getDownloadStatus(taskId) { return API.get(`/api/channels/download/status/${taskId}`, { showError: false }); },
         cancelDownload(taskId) { return API.post(`/api/channels/download/cancel/${taskId}`); },
         openFolder() { return API.post('/api/channels/open-folder'); },

@@ -177,7 +177,7 @@ const ChannelsAccountsPage = {
                     video_url: fi.videoUrl || '',
                     video_url_h264: fi.h264VideoInfo?.videoUrl || '',
                     video_url_h265: fi.h265VideoInfo?.videoUrl || '',
-                    createtime: fi.createtime ? String(fi.createtime) : String(Math.floor(Date.now() / 1000)),
+                    createtime: fi.createtime ? String(fi.createtime) : '',
                     decode_key: fi.media?.decodeKey || fi.decodeKey || ''
                 }).catch(e => console.error('保存初始视频失败:', e));
             }

@@ -252,6 +252,7 @@ const DownloadPage = {
             return;
         }
 
+        if (!LinkWorkspace.begin('download')) return;
         const btn = document.getElementById('btn-url-download');
         btn.disabled = true;
         btn.textContent = '启动中...';
@@ -268,13 +269,13 @@ const DownloadPage = {
             this.downloadTaskId = data.task_id;
             Toast.success(data.message);
 
-            document.getElementById('url-download-progress').style.display = 'block';
-            this.startProgressPolling();
+            LinkWorkspace.track('download', this.downloadTaskId);
         } catch (err) {
             // error shown by API
         } finally {
             btn.disabled = false;
             btn.innerHTML = '📥 开始下载';
+            LinkWorkspace.end('download');
         }
     },
 

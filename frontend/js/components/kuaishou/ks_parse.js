@@ -156,14 +156,23 @@ const KsParsePage = {
         parseBtn.textContent = '解析中...';
         document.getElementById('ks-download-result').style.display = 'none';
 
+        const requestToken = this._parseToken = (this._parseToken || 0) + 1;
+        const requestInput = document.getElementById('ks-url-input');
+        const requestEpoch = LinkWorkspace.epoch;
+        const currentRequest = () => this._parseToken === requestToken && LinkWorkspace.epoch === requestEpoch && Router.currentKey === 'ks_parse' && document.getElementById('ks-url-input') === requestInput && requestInput.value.trim() === url;
         try {
             const res = await API.kuaishou.parseSingle(url);
+            if (!currentRequest()) return;
+            if (Router.currentKey !== 'ks_parse' || urlInput.value.trim() !== url) return;
             if (res.error) throw new Error(res.error);
             const item = res.item || {};
             this.currentItem = item;
             this.renderPreview(item);
             Toast.show('解析成功！请确认作品信息后下载', 'success');
+            return true;
         } catch (err) {
+            if (!currentRequest()) return;
+            if(LinkWorkspace.active)LinkWorkspace.notice(LinkWorkspace.active, "解析失败：" + err.message);
             Toast.show(err.message || '解析链接失败，请检查链接有效性', 'error');
             this.clearPreview();
         } finally {

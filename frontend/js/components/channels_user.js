@@ -566,6 +566,8 @@ const ChannelsUserPage = {
 
         let completed = 0;
         let failed = 0;
+        await LinkWorkspace.preferenceWrite;
+        const useFolders = LinkWorkspace.savedPreferences?.media_use_folders === true;
 
         for (let i = 0; i < selectedList.length; i++) {
             if (this.isBatchDownloadingCanceled) {
@@ -598,7 +600,7 @@ const ChannelsUserPage = {
             appendLog(`⬇️ (${currentIndex}/${selectedList.length}) 正在下载: ${video.description || '无描述'}`);
 
             try {
-                await API.channels.download(downloadUrl, video.description, video.createtime, video.decode_key);
+                await API.channels.download(downloadUrl, video.description, video.createtime, video.decode_key, {author:this.authorInfo?.nickname||'',work_id:video.id||'',use_folders:useFolders});
                 completed++;
                 appendLog(`✅ (${currentIndex}/${selectedList.length}) 成功！视频已保存并自动解密。`);
             } catch (err) {
@@ -680,7 +682,7 @@ const ChannelsUserPage = {
         App.downloadChannelsVideo(downloadUrl, video.description, video.createtime, video.decode_key, async () => {
             await this.loadHistory();
             this.renderVideos();
-        });
+        }, {author:this.authorInfo?.nickname||'',work_id:video.id||''});
     },
 
     async playLocalVideo(path) {

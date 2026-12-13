@@ -29,6 +29,13 @@ def app_dir() -> Path:
     On Windows (frozen), data is stored next to the executable.
     In dev mode, data is stored in the project root.
     """
+    override = os.environ.get("WECHAT_MP_TOOLS_DATA_ROOT", "").strip()
+    if override:
+        root = Path(override).expanduser()
+        if not root.is_absolute():
+            raise ValueError("WECHAT_MP_TOOLS_DATA_ROOT must be an absolute path")
+        root.mkdir(parents=True, exist_ok=True)
+        return root.resolve()
     if is_frozen():
         if sys.platform == "darwin":
             # macOS: always use the standard Application Support directory.

@@ -225,6 +225,31 @@ class TestBackendPersistenceAndRoutes(unittest.TestCase):
                     err_txt = resp_cache.get_json()["error"]
                     self.assertTrue("沙盒" in err_txt or "无法完全删除" in err_txt)
 
+                class _DummyThread:
+                    def __init__(self, target=None, daemon=None):
+                        self._alive = False
+                    def start(self):
+                        self._alive = True
+                    def is_alive(self):
+                        return self._alive
+
+                orig_task = dict(ch._cookie_task)
+                orig_thread = ch._cookie_thread
+                orig_started = ch._cookie_task_started_at
+                try:
+                    ch._cookie_task = {"status": "idle", "cookie": None, "error": None}
+                    ch._cookie_thread = None
+                    ch._cookie_task_started_at = 0.0
+                    with mock.patch.object(ch.threading, "Thread", _DummyThread):
+                        resp_cookie = client.post("/api/channels/start_cookie_acquisition", json={})
+                        self.assertEqual(resp_cookie.status_code, 200)
+                        self.assertIn("message", resp_cookie.get_json())
+                        self.assertEqual(ch._cookie_task["status"], "running")
+                finally:
+                    ch._cookie_task = orig_task
+                    ch._cookie_thread = orig_thread
+                    ch._cookie_task_started_at = orig_started
+
     def test_windows_simple_cache_eviction_and_dynamic_flask_url(self):
         import backend.channels as ch
         from backend.mitm_proxy import ChannelsAddon

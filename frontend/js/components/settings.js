@@ -129,6 +129,13 @@ const SettingsPage = {
                     </div>
                 </div>
 
+                <div class="card" data-mp-hide>
+                    <div class="card-header"><h3 class="card-title">媒体保存方式</h3></div>
+                    <label class="form-checkbox-label" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="setting-media-text"><span>同时保存文案</span></label>
+                    <label class="form-checkbox-label" style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="setting-media-folders"><span>是否使用文件夹下载</span></label>
+                    <p class="form-hint">默认只保存媒体，单视频直接放入本平台下载总目录；勾选文件夹选项后按作者归类。图集保留图片包，公众号文章格式不变。</p>
+                </div>
+
                 <!-- B站下载配置（公众号版由 mp-mode.js 隐藏） -->
                 <div class="card" data-mp-hide>
                     <div class="card-header">
@@ -313,6 +320,10 @@ const SettingsPage = {
         const biliDanmaku = document.getElementById('setting-bili-danmaku');
         const biliSubtitle = document.getElementById('setting-bili-subtitle');
 
+        const mediaText = document.getElementById('setting-media-text');
+        if (mediaText) mediaText.checked = data.save_media_text === true;
+        const mediaFolders = document.getElementById('setting-media-folders');
+        if(mediaFolders)mediaFolders.checked = data.media_use_folders === true;
         if (dirInput) dirInput.value = data.download_dir || '';
         if (concurrentInput) concurrentInput.value = data.concurrent_downloads || 1;
         if (saveImagesCheck) saveImagesCheck.checked = data.auto_save_images !== undefined ? !!data.auto_save_images : true;
@@ -338,8 +349,8 @@ const SettingsPage = {
         if (adminPassword) adminPassword.value = data.admin_password || '';
         
         if (biliQuality) biliQuality.value = data.bili_video_quality || '1080p';
-        if (biliDanmaku) biliDanmaku.checked = data.bili_download_danmaku !== undefined ? !!data.bili_download_danmaku : true;
-        if (biliSubtitle) biliSubtitle.checked = data.bili_download_subtitle !== undefined ? !!data.bili_download_subtitle : true;
+        if (biliDanmaku) biliDanmaku.checked = data.media_bili_danmaku === true;
+        if (biliSubtitle) biliSubtitle.checked = data.media_bili_subtitle === true;
         this.toggleRssUpload();
         this.syncRssEndMinute();
     },
@@ -427,12 +438,15 @@ const SettingsPage = {
             rss_token: rssToken ? rssToken.value.trim() : '',
             admin_password: adminPassword ? adminPassword.value.trim() : '',
             bili_video_quality: biliQuality ? biliQuality.value : '1080p',
-            bili_download_danmaku: biliDanmaku ? biliDanmaku.checked : true,
-            bili_download_subtitle: biliSubtitle ? biliSubtitle.checked : true,
+            save_media_text: document.getElementById('setting-media-text')?.checked === true,
+            media_use_folders: document.getElementById('setting-media-folders')?.checked === true,
+            media_bili_danmaku: biliDanmaku ? biliDanmaku.checked : false,
+            media_bili_subtitle: biliSubtitle ? biliSubtitle.checked : false,
         };
 
         try {
             await API.settings.save(settings);
+            if(typeof LinkWorkspace!=='undefined')LinkWorkspace.preferencesChanged(settings);
             Toast.success('设置已保存');
             this.settings = settings;
         } catch (err) {
@@ -464,11 +478,14 @@ const SettingsPage = {
                 rss_token: '',
                 admin_password: '',
                 bili_video_quality: '1080p',
-                bili_download_danmaku: true,
-                bili_download_subtitle: true,
+                save_media_text: false,
+                media_use_folders: false,
+                media_bili_danmaku: false,
+                media_bili_subtitle: false,
             };
             try {
                 await API.settings.save(defaults);
+                if(typeof LinkWorkspace!=='undefined')LinkWorkspace.preferencesChanged(defaults);
                 Toast.success('设置已重置为默认值');
                 await this.loadSettings();
             } catch (err) {

@@ -213,7 +213,7 @@ const App = {
         });
     },
 
-    async downloadChannelsVideo(videoUrl, description, createtime, decryptKey, onSuccessCallback) {
+    async downloadChannelsVideo(videoUrl, description, createtime, decryptKey, onSuccessCallback, metadata = {}) {
         if (!videoUrl) {
             Toast.error('下载链接无效');
             return;
@@ -251,7 +251,7 @@ const App = {
         });
 
         try {
-            const startRes = await API.channels.downloadAsync(videoUrl, description, createtime, decryptKey);
+            const startRes = await API.channels.downloadAsync(videoUrl, description, createtime, decryptKey, metadata);
             if (!startRes.success || !startRes.task_id) {
                 throw new Error(startRes.error || '无法启动下载任务');
             }

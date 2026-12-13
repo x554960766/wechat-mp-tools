@@ -19,11 +19,7 @@ from backend.runtime import app_dir
 APP_VERSION = "2.3.10"
 
 # ── 路径配置 ──────────────────────────────────────────────
-if getattr(sys, 'frozen', False):
-    # 打包后数据保存在 exe 或 .app 旁边，避免写入应用包内部。
-    SCRIPT_DIR = app_dir()
-else:
-    SCRIPT_DIR = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = app_dir()
 DATA_DIR = SCRIPT_DIR / "data"
 OUTPUT_DIR = DATA_DIR / "articles_full"
 CONFIG_FILE = DATA_DIR / "wechat_mp_config.json"
@@ -47,6 +43,10 @@ DEFAULT_HEADERS = {
 
 # ── 默认应用设置 ──────────────────────────────────────────
 DEFAULT_SETTINGS = {
+    "save_media_text": False,
+    "media_use_folders": False,
+    "media_bili_subtitle": False,
+    "media_bili_danmaku": False,
     "download_dir": str(OUTPUT_DIR),
     "page_size": 10,
     "max_articles": 50,
