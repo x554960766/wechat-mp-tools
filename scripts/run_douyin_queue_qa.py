@@ -106,7 +106,7 @@ def dy_status():
 
 @app.route('/api/version/check')
 def version():
-    return jsonify({'current_version':'2.3.11-qa','has_update':False})
+    return jsonify({'current_version':'2.4.0-qa','has_update':False})
 
 
 @app.route('/api/<path:path>',methods=['GET','POST'])

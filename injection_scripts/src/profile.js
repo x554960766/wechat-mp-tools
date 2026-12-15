@@ -2,18 +2,112 @@
  * @file 用户主页
  */
 (() => {
+  if (typeof window !== "undefined") {
+    if (window.__wx_profile_inited__) return;
+    window.__wx_profile_inited__ = true;
+  }
+
   insert_channels_style();
-  
+
   // 解决主页加载时 my_username 初始化的竞态条件
   var my_username = typeof __wx_username !== "undefined" ? __wx_username : "";
 
-  // 缓存当前页面已加载 of feeds 和原始 objects 数据，及最后的 lastBuffer 游标
+  // 缓存当前页面已加载的 feeds 和原始 objects 数据，及最后的 lastBuffer 游标
   let cachedFeeds = [];
   let cachedRawObjects = [];
   let pageLastBuffer = "";
+  let activeUsername = "";
+  let lastWechatProfileUsername = "";
+  let fallbackTimer = null;
+  let mountDebounceTimer = null;
+
+  function __wx_remove_node(el) {
+    if (!el) return;
+    if (typeof el.remove === "function") {
+      el.remove();
+    } else if (el.parentNode) {
+      el.parentNode.removeChild(el);
+    }
+  }
+
+  function __wx_get_vue_app() {
+    if (typeof window !== "undefined" && window.__wx_liteapp_app__) {
+      return window.__wx_liteapp_app__;
+    }
+    var appEl = typeof document !== "undefined" ? document.getElementById("app") : null;
+    return (appEl && appEl.__vue_app__) || null;
+  }
+
+  function __wx_get_vue_route() {
+    var app = __wx_get_vue_app();
+    var props = app && app.config && app.config.globalProperties;
+    if (!props) return null;
+    return props.$route || (props.$router && props.$router.currentRoute && props.$router.currentRoute.value) || null;
+  }
+
+  function __wx_is_profile_route() {
+    if (typeof window !== "undefined" && window.location && window.location.pathname === "/web/pages/profile") {
+      return true;
+    }
+    var route = __wx_get_vue_route();
+    if (route) {
+      if (route.name === "FinderProfile" || route.name === "FinderMpProfile") {
+        return true;
+      }
+      if (typeof route.path === "string" && /^\/(mp_)?profile\b/i.test(route.path)) {
+        return true;
+      }
+    }
+    var pathname = (typeof window !== "undefined" && window.location && window.location.pathname) || "";
+    var hash = (typeof window !== "undefined" && window.location && window.location.hash) || "";
+    if (/\/(mp_)?profile\b/i.test(pathname) || /\/(mp_)?profile\b/i.test(hash)) {
+      return true;
+    }
+    return false;
+  }
+
+  function __wx_find_opr_area() {
+    if (typeof document === "undefined") return null;
+    return document.querySelector(".opr-area") || document.querySelector('[class*="opr-area"]');
+  }
+
+  function __wx_is_profile_page() {
+    return __wx_is_profile_route() || !!__wx_find_opr_area();
+  }
+
+  function __wx_get_route_username() {
+    var route = __wx_get_vue_route();
+    if (route) {
+      var q = route.query || {};
+      var p = route.params || {};
+      if (__wx_is_profile_route() || q.username || p.username) {
+        var ru = q.username || p.username || q.finderUsername;
+        if (ru) return ru;
+      }
+    }
+    var href = (typeof window !== "undefined" && window.location && window.location.href) || "";
+    if (href && typeof WXU !== "undefined" && typeof WXU.get_queries === "function") {
+      var queries = WXU.get_queries(href);
+      if (queries && queries.username) return queries.username;
+    }
+    return null;
+  }
+
+  function resetAuthorCacheIfNeeded(username) {
+    if (!username) return;
+    if (activeUsername && activeUsername !== username) {
+      cachedFeeds = [];
+      cachedRawObjects = [];
+      pageLastBuffer = "";
+    }
+    activeUsername = username;
+  }
 
   if (typeof WXU !== "undefined" && WXU.onUserFeedsLoaded) {
     WXU.onUserFeedsLoaded((data) => {
+      if (typeof window !== "undefined" && window.__wx_internal_user_page_calls__ > 0) {
+        return;
+      }
       let rawList = [];
       let buf = "";
       if (Array.isArray(data)) {
@@ -22,11 +116,34 @@
         rawList = data.feeds;
         buf = data.lastBuffer || "";
       }
-      
+
+      let loadedUsername = (data && !Array.isArray(data) && data.username) || "";
+      if (!loadedUsername && data && data.raw && data.raw.contact && data.raw.contact.username) {
+        loadedUsername = data.raw.contact.username;
+      }
+      if (!loadedUsername && rawList[0] && rawList[0].contact && rawList[0].contact.username) {
+        loadedUsername = rawList[0].contact.username;
+      }
+      if (loadedUsername) {
+        lastWechatProfileUsername = loadedUsername;
+      }
+
+      const routeUsername = __wx_get_route_username();
+      if (!__wx_is_profile_page()) {
+        return;
+      }
+      if (routeUsername && loadedUsername && routeUsername !== loadedUsername) {
+        return;
+      }
+      const targetUsername = routeUsername || loadedUsername;
+      if (targetUsername) {
+        resetAuthorCacheIfNeeded(targetUsername);
+      }
+
       if (buf) {
         pageLastBuffer = buf;
       }
-      
+
       rawList.forEach((obj) => {
         const feed = WXU.format_feed(obj);
         if (feed && feed.type !== "live") {
@@ -36,6 +153,8 @@
           }
         }
       });
+
+      __wx_schedule_mount();
     });
   }
 
@@ -119,7 +238,7 @@
         $progressCard.style.opacity = "0";
         setTimeout(() => {
           if ($progressCard) {
-            $progressCard.remove();
+            __wx_remove_node($progressCard);
             $progressCard = null;
           }
         }, 300);
@@ -131,10 +250,22 @@
    * 获取当前页 username
    */
   function __wx_get_username() {
-    var { href } = window.location;
-    if (!href) return null;
-    const queries = WXU.get_queries(href);
-    return queries.username || null;
+    var ru = __wx_get_route_username();
+    if (ru) return ru;
+    var app = __wx_get_vue_app();
+    var pinia = app && app.config && app.config.globalProperties && app.config.globalProperties.$pinia;
+    var stores = pinia && pinia._s;
+    if (stores && typeof stores.get === "function") {
+      var candidates = ["profile", "userPage", "author", "finderProfile", "user"];
+      for (var i = 0; i < candidates.length; i++) {
+        var st = stores.get(candidates[i]);
+        if (!st) continue;
+        var u = (st.contact && st.contact.username) || (st.author && st.author.username) || st.username;
+        if (u) return u;
+      }
+    }
+    if (lastWechatProfileUsername) return lastWechatProfileUsername;
+    return null;
   }
 
   /**
@@ -147,6 +278,14 @@
     if (!my_username && typeof __wx_username !== "undefined" && __wx_username) {
       my_username = __wx_username;
     }
+    if (!my_username) {
+      var app = __wx_get_vue_app();
+      var pinia = app && app.config && app.config.globalProperties && app.config.globalProperties.$pinia;
+      var meStore = pinia && pinia._s && typeof pinia._s.get === "function" && pinia._s.get("me");
+      if (meStore && meStore.finderUsername) {
+        my_username = meStore.finderUsername;
+      }
+    }
     var payload = {
       username: username,
       finderUsername: my_username || username,
@@ -154,7 +293,17 @@
       needFansCount: 0,
       objectId: "0",
     };
-    var r = await WXU.API.finderUserPage(payload);
+    var r;
+    if (typeof window !== "undefined") {
+      window.__wx_internal_user_page_calls__ = (window.__wx_internal_user_page_calls__ || 0) + 1;
+    }
+    try {
+      r = await WXU.API.finderUserPage(payload);
+    } finally {
+      if (typeof window !== "undefined") {
+        window.__wx_internal_user_page_calls__ = Math.max(0, (window.__wx_internal_user_page_calls__ || 1) - 1);
+      }
+    }
     if (r.errCode !== 0) {
       WXU.error({ msg: r.errMsg, alert: 0 });
       return null;
@@ -180,6 +329,7 @@
       WXU.error({ msg: "username 不能为空" });
       return;
     }
+    resetAuthorCacheIfNeeded(username);
 
     let allFeeds = [];
     let selectedSet = new Set();
@@ -242,7 +392,7 @@
     }
 
     function appendFeeds(feeds, startIdx) {
-      if ($loadMoreBtn.parentNode) $loadMoreBtn.remove();
+      if ($loadMoreBtn.parentNode) __wx_remove_node($loadMoreBtn);
       feeds.forEach((feed, i) => {
         const idx = startIdx + i;
         const div = document.createElement("div");
@@ -291,7 +441,7 @@
 
     function close() {
       isCancelled = true;
-      $overlay.remove();
+      __wx_remove_node($overlay);
     }
 
     // 事件代理：点击行 toggle 选中
@@ -472,6 +622,7 @@
       WXU.error({ msg: "username 不能为空" });
       return;
     }
+    resetAuthorCacheIfNeeded(username);
 
     let cancelled = false;
     let totalSynced = 0;
@@ -564,16 +715,62 @@
     }
   }
 
+  function __wx_remove_floating_bar() {
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    var bar = typeof document !== "undefined" ? document.getElementById("wx-profile-floating-bar") : null;
+    if (bar) __wx_remove_node(bar);
+  }
+
+  function __wx_ensure_floating_bar() {
+    if (typeof document === "undefined" || !document.body) return null;
+    var existing = document.getElementById("wx-profile-floating-bar");
+    if (existing) return existing;
+
+    var $bar = document.createElement("div");
+    $bar.id = "wx-profile-floating-bar";
+    $bar.style.cssText =
+      "position:fixed;right:20px;bottom:76px;z-index:100000;display:flex;gap:8px;align-items:center;" +
+      "background:rgba(30,30,35,0.92);color:#fff;padding:8px 12px;border-radius:12px;" +
+      "box-shadow:0 8px 24px rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.12);" +
+      "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;";
+
+    var $syncBtn = document.createElement("button");
+    $syncBtn.id = "wx-profile-float-sync";
+    $syncBtn.className = "button h-7 weui-btn weui-btn_primary weui-btn_mini";
+    $syncBtn.style.cssText =
+      "border:0;border-radius:14px;padding:6px 12px;background:#07C160;color:#fff;font-size:12px;font-weight:600;cursor:pointer;";
+    $syncBtn.innerText = "同步当前作者作品";
+    $syncBtn.onclick = () => __wx_sync_author($syncBtn);
+
+    var $batchBtn = document.createElement("button");
+    $batchBtn.id = "wx-profile-float-batch";
+    $batchBtn.className = "button h-7 weui-btn weui-btn_default weui-btn_mini";
+    $batchBtn.style.cssText =
+      "border:1px solid rgba(255,255,255,0.2);border-radius:14px;padding:6px 12px;background:rgba(255,255,255,0.12);color:#fff;font-size:12px;cursor:pointer;";
+    $batchBtn.innerText = "批量下载";
+    $batchBtn.onclick = () => __wx_open_batch_panel();
+
+    $bar.appendChild($syncBtn);
+    $bar.appendChild($batchBtn);
+    document.body.appendChild($bar);
+    return $bar;
+  }
+
   /**
    * 插入操作按钮
    */
-  function __wx_insert_buttons() {
-    const $operation = document.querySelector(".opr-area");
+  function __wx_insert_buttons($targetOperation) {
+    const $operation = $targetOperation || __wx_find_opr_area();
     if (!$operation) return false;
-    if (document.getElementById("wx-batch-download-btn")) return true;
+    __wx_remove_floating_bar();
+    if ($operation.querySelector("#wx-sync-author-btn")) return true;
 
     // 创建按钮容器，保证两个按钮紧挨着
     const $wrap = document.createElement("span");
+    $wrap.id = "wx-profile-btn-wrap";
     $wrap.style.cssText = "display:inline-flex;gap:4px;margin-left:8px;";
 
     // --- 批量下载按钮 ---
@@ -588,6 +785,7 @@
     $syncBtn.id = "wx-sync-author-btn";
     $syncBtn.className = "button h-7 weui-btn weui-btn_default weui-btn_mini";
     $syncBtn.innerText = "同步作品";
+    $syncBtn.title = "同步当前作者作品到系统";
     $syncBtn.onclick = () => __wx_sync_author($syncBtn);
 
     $wrap.appendChild($btn);
@@ -597,10 +795,72 @@
     return true;
   }
 
+  function __wx_reconcile_profile_ui() {
+    var routeUsername = __wx_get_route_username();
+    if (routeUsername) {
+      resetAuthorCacheIfNeeded(routeUsername);
+    }
+    var $operation = __wx_find_opr_area();
+    if ($operation) {
+      __wx_insert_buttons($operation);
+      return;
+    }
+    if (__wx_is_profile_route()) {
+      if (
+        typeof document !== "undefined" &&
+        !document.getElementById("wx-profile-floating-bar") &&
+        !fallbackTimer
+      ) {
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          if (!__wx_find_opr_area() && __wx_is_profile_route()) {
+            __wx_ensure_floating_bar();
+          }
+        }, 800);
+      }
+    } else {
+      __wx_remove_floating_bar();
+    }
+  }
+
+  function __wx_schedule_mount() {
+    if (mountDebounceTimer) return;
+    mountDebounceTimer = setTimeout(() => {
+      mountDebounceTimer = null;
+      __wx_reconcile_profile_ui();
+    }, 60);
+  }
+
   WXU.onInit((data) => {
-    my_username = data.mainFinderUsername || my_username;
+    my_username = (data && data.mainFinderUsername) || my_username;
   });
-  WXU.observe_node(".opr-area", () => {
-    __wx_insert_buttons();
-  });
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("wx-liteapp-route-change", () => __wx_reconcile_profile_ui());
+    window.addEventListener("hashchange", () => __wx_reconcile_profile_ui());
+    window.addEventListener("popstate", () => __wx_reconcile_profile_ui());
+  }
+
+  function __wx_start_profile_observer() {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return false;
+    var $root = document.getElementById("app") || document.body || document.documentElement;
+    if (!$root) return false;
+    var obs = new MutationObserver(() => {
+      var $op = __wx_find_opr_area();
+      if ($op && $op.querySelector("#wx-sync-author-btn")) {
+        if (document.getElementById("wx-profile-floating-bar")) {
+          __wx_remove_floating_bar();
+        }
+        return;
+      }
+      __wx_schedule_mount();
+    });
+    obs.observe($root, { childList: true, subtree: true });
+    __wx_reconcile_profile_ui();
+    return true;
+  }
+
+  if (!__wx_start_profile_observer()) {
+    WXU.onDOMContentLoaded(__wx_start_profile_observer);
+  }
 })();

@@ -499,22 +499,41 @@ var WXU = (() => {
     return parts.join(" ");
   }
   function get_queries(href) {
-    var [pathname, search] = decodeURIComponent(href).split("?");
-    var queries = decodeURIComponent(search)
-      .split("&")
-      .map((item) => {
-        const [key, value] = item.split("=");
-        return {
-          [key]: value,
-        };
-      })
-      .reduce(
-        (prev, cur) => ({
-          ...prev,
-          ...cur,
-        }),
-        {},
-      );
+    if (!href || typeof href !== "string") {
+      return {};
+    }
+    var queries = {};
+    var parseSegment = function (seg) {
+      if (!seg) return;
+      var qIdx = seg.indexOf("?");
+      if (qIdx === -1) return;
+      var search = seg.slice(qIdx + 1);
+      if (!search) return;
+      search.split("&").forEach(function (item) {
+        if (!item) return;
+        var eqIdx = item.indexOf("=");
+        var rawKey = eqIdx === -1 ? item : item.slice(0, eqIdx);
+        var rawVal = eqIdx === -1 ? "" : item.slice(eqIdx + 1);
+        var key = rawKey;
+        var val = rawVal;
+        try {
+          key = decodeURIComponent(rawKey);
+        } catch (_) {}
+        try {
+          val = decodeURIComponent(rawVal);
+        } catch (_) {}
+        if (key) {
+          queries[key] = val;
+        }
+      });
+    };
+    var hashIdx = href.indexOf("#");
+    if (hashIdx === -1) {
+      parseSegment(href);
+    } else {
+      parseSegment(href.slice(0, hashIdx));
+      parseSegment(href.slice(hashIdx + 1));
+    }
     return queries;
   }
 

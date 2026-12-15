@@ -271,6 +271,7 @@ def install_system_cert(ca_cert_path):
         return True
 
     if sys.platform == "darwin":
+        details = []
         # 1. 尝试直接安装至用户 Login 钥匙串
         try:
             keychain_path = os.path.expanduser("~/Library/Keychains/login.keychain-db")
@@ -282,25 +283,39 @@ def install_system_cert(ca_cert_path):
                 "-p", "ssl",
                 "-k", keychain_path,
                 str(ca_cert_path)
-            ], capture_output=True, text=True, timeout=5)
+            ], capture_output=True, text=True, timeout=30)
             if res.returncode == 0 and check_cert_trusted(force=True):
                 return True
+            err_txt = (res.stderr or res.stdout or "").strip() if isinstance(getattr(res, "stderr", None), str) else ""
+            msg = f"login 钥匙串写入失败 (exit={res.returncode})" + (f": {err_txt}" if err_txt else "")
+            print(f"Login keychain installation note: {msg}")
+            details.append(msg)
         except Exception as e:
             print(f"Login keychain installation note: {e}")
+            details.append(str(e))
 
         # 2. 唤起系统提权弹窗安装至系统钥匙串 (/Library/Keychains/System.keychain)
         try:
             cert_str = str(ca_cert_path)
             inner = f"/usr/bin/security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain '{cert_str}'"
             osa = f'do shell script "{inner}" with administrator privileges'
-            res = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=30)
+            res = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=45)
             if res.returncode == 0 and check_cert_trusted(force=True):
                 return True
+            err_txt = (res.stderr or res.stdout or "").strip() if isinstance(getattr(res, "stderr", None), str) else ""
+            msg = f"System 钥匙串提权失败 (exit={res.returncode})" + (f": {err_txt}" if err_txt else "")
+            print(f"System keychain osascript note: {msg}")
+            details.append(msg)
         except Exception as system_err:
             print(f"System keychain osascript failed: {system_err}")
+            details.append(str(system_err))
 
         if not check_cert_trusted(force=True):
-            _LAST_CERT_INSTALL_ERROR = f"macOS 钥匙串未能自动信任证书，请双击 {ca_cert_path} 并在钥匙串访问中设为「始终信任」。"
+            detail_suffix = f"（{'；'.join(details)}）" if details else ""
+            _LAST_CERT_INSTALL_ERROR = (
+                f"macOS 钥匙串未能自动信任证书{detail_suffix}。"
+                f"请点击下方下载或双击 {ca_cert_path}，在「钥匙串访问」中设为「始终信任」。"
+            )
             return False
         return True
     elif sys.platform == "win32":
@@ -1866,6 +1881,7 @@ def _inject_liteapp_bootstrap(js_script: str) -> str:
         "src/utils.js",
         "src/components.js",
         "src/liteapp_runtime.js",
+        "src/profile.js",
         "src/automation.js",
     ]
     bootstrap = (
@@ -1893,7 +1909,7 @@ def _inject_liteapp_bootstrap(js_script: str) -> str:
         "next();return;"
         "}"
         "var s=document.createElement('script');"
-        "s.src=base+rel;s.async=false;"
+        "s.crossOrigin='anonymous';s.src=base+rel+'?t='+Date.now();s.async=false;"
         "s.onload=next;s.onerror=next;"
         "(document.head||document.documentElement).appendChild(s);"
         "}"
@@ -2593,6 +2609,9 @@ class ProxyManager:
         self.port = 5202
         self.last_error = None
         self._monitor_thread = None
+        self.last_cache_cleanup = None
+        self._cache_watch_stop = threading.Event()
+        self._cache_watch_thread = None
 
     @property
     def running(self):
@@ -2658,15 +2677,39 @@ class ProxyManager:
         cleanup_mitmproxy_logging_handlers()
 
         try:
-            # 清理 Windows 下闲置微信的过期 LiteApp/网页脚本缓存（保留登录凭证与 Cookie）
-            if sys.platform == "win32":
-                try:
-                    from backend.channels import evict_windows_channels_cache_if_idle
-                    evicted = evict_windows_channels_cache_if_idle()
-                    if evicted:
-                        print(f"[Proxy] Windows 启动前已自动清理 {evicted} 个过期视频号缓存条目", flush=True)
-                except Exception as cache_ex:
-                    print(f"[Proxy] Windows 自动清缓存跳过: {cache_ex}", flush=True)
+            self._cache_watch_stop.set()
+            self._cache_watch_stop.clear()
+            # 清理闲置微信的过期 LiteApp/网页脚本缓存（保留登录凭证与 Cookie）
+            try:
+                from backend.channels import prepare_channels_liteapp_cache, is_wechat_running
+                cache_res = prepare_channels_liteapp_cache()
+                self.last_cache_cleanup = cache_res
+                c_status = cache_res.get("status")
+                if c_status == "evicted":
+                    print(f"[Proxy] 启动前已自动备份移走 {cache_res.get('evicted', 0)} 个旧版视频号/LiteApp 缓存条目", flush=True)
+                elif c_status == "deferred":
+                    print(f"[Proxy] {cache_res.get('message')}", flush=True)
+                    def _watch_wechat_exit_and_clean_cache():
+                        for _ in range(300):
+                            if self._cache_watch_stop.wait(2.0):
+                                return
+                            if not is_wechat_running():
+                                try:
+                                    res2 = prepare_channels_liteapp_cache()
+                                    self.last_cache_cleanup = res2
+                                    print(f"[Proxy] 微信退出后缓存处理完成: {res2.get('status')} - {res2.get('message')}", flush=True)
+                                except Exception as ex2:
+                                    print(f"[Proxy] 微信退出后清缓存异常: {ex2}", flush=True)
+                                return
+                    self._cache_watch_thread = threading.Thread(
+                        target=_watch_wechat_exit_and_clean_cache,
+                        daemon=True,
+                    )
+                    self._cache_watch_thread.start()
+                elif c_status == "tcc_blocked":
+                    print(f"[Proxy] {cache_res.get('message')}", flush=True)
+            except Exception as cache_ex:
+                print(f"[Proxy] 自动清缓存跳过: {cache_ex}", flush=True)
 
             # 0. 准备证书与目录
             ensure_ca_certificates()
@@ -2798,6 +2841,7 @@ class ProxyManager:
             raise ex
 
     def stop(self):
+        self._cache_watch_stop.set()
         # 1. 首先无论如何优先还原系统代理，保障用户系统网络通畅
         try:
             set_system_proxy(False, port=self.port)

@@ -4,9 +4,12 @@
 """
 
 import os
+import plistlib
 import re
+import secrets
 import shutil
 import socket
+import stat
 import sys
 import time
 import random
@@ -1303,12 +1306,16 @@ def get_proxy_status():
     """获取代理服务运行状态与证书信任状态"""
     from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted
     manager = ProxyManager.get_instance()
-    return jsonify({
+    payload = {
         "proxy_running": manager.running,
         "cert_installed": check_cert_trusted(),
         "proxy_port": manager.port,
         "cert_path": str(CA_CERT_PATH),
-    })
+    }
+    cache_info = getattr(manager, "last_cache_cleanup", None)
+    if isinstance(cache_info, dict):
+        payload["cache_cleanup"] = cache_info
+    return jsonify(payload)
 
 
 @channels_bp.route("/proxy/start", methods=["POST"])
@@ -1327,6 +1334,9 @@ def start_proxy_server():
                 "cert_path": str(CA_CERT_PATH),
                 "download_url": "/api/channels/proxy/download-cert",
             }
+            cache_info = getattr(manager, "last_cache_cleanup", None)
+            if isinstance(cache_info, dict):
+                payload["cache_cleanup"] = cache_info
             if not cert_ok:
                 payload["warning"] = (
                     get_last_cert_install_error()
@@ -1408,7 +1418,7 @@ def is_wechat_running() -> bool:
     if sys.platform == "darwin":
         try:
             chk = subprocess.run(
-                ["pgrep", "-f", r"WeChat\.app/Contents/MacOS/(WeChat|WeChatAppEx|WeApp)"],
+                ["pgrep", "-f", r"(WeChat|微信)\.app/Contents/MacOS/(WeChat|WeChatAppEx|WeApp)"],
                 capture_output=True,
                 timeout=3,
             )
@@ -1458,6 +1468,11 @@ def is_wechat_running() -> bool:
 
 
 _SIMPLE_CACHE_MAGIC = 0xFCFB6D1BA7725C30
+_BLOCKFILE_INDEX_MAGIC = 0xC103CAC3
+_BLOCKFILE_DATA_MAGIC = 0xC104CAC3
+_BLOCKFILE_INDEX_HEADER_SIZE = 368
+_LITEAPP_CACHE_BACKUP_DIR = "wxchannels-liteapp-sdk-backup"
+_LITEAPP_CACHE_VERSION_FILE = ".wxchannels-liteapp-sdk-version"
 _CACHE_KEY_TARGETS = (
     "res.wx.qq.com/t/wx_fed/cdn_libs/res/libpag/",
     "channels.weixin.qq.com/web/pages/",
@@ -1467,10 +1482,128 @@ _CACHE_KEY_TARGETS = (
 )
 
 
+def detect_wechat_version() -> str:
+    """只读检测本机安装的微信版本号，检测失败返回空字符串。"""
+    if sys.platform == "darwin":
+        bundles = [
+            Path("/Applications/WeChat.app"),
+            Path("/Applications/微信.app"),
+            Path.home() / "Applications" / "WeChat.app",
+            Path.home() / "Applications" / "微信.app",
+        ]
+        for bundle in bundles:
+            plist_path = bundle / "Contents" / "Info.plist"
+            try:
+                if not plist_path.is_file():
+                    continue
+                with open(plist_path, "rb") as f:
+                    info = plistlib.load(f)
+                for key in ("WeChatBundleVersion", "CFBundleShortVersionString"):
+                    val = str(info.get(key) or "").strip()
+                    if val:
+                        return val
+            except Exception:
+                continue
+        return ""
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import winreg
+
+            install_dirs = []
+            reg_keys = (
+                (winreg.HKEY_CURRENT_USER, r"Software\Tencent\Weixin"),
+                (winreg.HKEY_CURRENT_USER, r"Software\Tencent\WeChat"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Tencent\Weixin"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Tencent\WeChat"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\Tencent\Weixin"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\Tencent\WeChat"),
+            )
+            for root_key, subkey in reg_keys:
+                try:
+                    with winreg.OpenKey(root_key, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, "InstallPath")
+                        if val:
+                            install_dirs.append(Path(str(val).strip()))
+                except Exception:
+                    continue
+            for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+                base = os.environ.get(env_var)
+                if base:
+                    install_dirs.append(Path(base) / "Tencent" / "Weixin")
+                    install_dirs.append(Path(base) / "Tencent" / "WeChat")
+
+            class _VS_FIXEDFILEINFO(ctypes.Structure):
+                _fields_ = [
+                    ("dwSignature", wintypes.DWORD),
+                    ("dwStrucVersion", wintypes.DWORD),
+                    ("dwFileVersionMS", wintypes.DWORD),
+                    ("dwFileVersionLS", wintypes.DWORD),
+                    ("dwProductVersionMS", wintypes.DWORD),
+                    ("dwProductVersionLS", wintypes.DWORD),
+                    ("dwFileFlagsMask", wintypes.DWORD),
+                    ("dwFileFlags", wintypes.DWORD),
+                    ("dwFileOS", wintypes.DWORD),
+                    ("dwFileType", wintypes.DWORD),
+                    ("dwFileSubtype", wintypes.DWORD),
+                    ("dwFileDateMS", wintypes.DWORD),
+                    ("dwFileDateLS", wintypes.DWORD),
+                ]
+
+            ver_dll = ctypes.windll.version
+            for d in install_dirs:
+                for exe in ("Weixin.exe", "WeChat.exe"):
+                    exe_path = d / exe
+                    try:
+                        if not exe_path.is_file():
+                            continue
+                        handle = wintypes.DWORD(0)
+                        size = ver_dll.GetFileVersionInfoSizeW(str(exe_path), ctypes.byref(handle))
+                        if not size:
+                            continue
+                        buf = ctypes.create_string_buffer(size)
+                        if not ver_dll.GetFileVersionInfoW(str(exe_path), 0, size, buf):
+                            continue
+                        ptr = ctypes.c_void_p()
+                        length = wintypes.UINT(0)
+                        if ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+                            if ptr.value and length.value >= ctypes.sizeof(_VS_FIXEDFILEINFO):
+                                ffi = ctypes.cast(ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+                                ms, ls = ffi.dwFileVersionMS, ffi.dwFileVersionLS
+                                return f"{ms >> 16}.{ms & 0xffff}.{ls >> 16}.{ls & 0xffff}"
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+    return ""
+
+
+def _match_cache_key_bytes(key_bytes: bytes) -> bool:
+    key_str = key_bytes.decode("utf-8", errors="ignore").lower()
+    return any(t in key_str for t in _CACHE_KEY_TARGETS)
+
+
+def _is_real_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+        return stat.S_ISDIR(st.st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _open_regular_cache_file(path: Path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular cache file: {path}")
+    return open(path, "rb")
+
+
 def _match_simple_cache_target(cache_file: Path) -> bool:
     """按 Chromium Simple Cache v5 格式解析缓存键，仅精准识别视频号脚本/页面缓存。"""
     try:
-        with open(cache_file, "rb") as f:
+        with _open_regular_cache_file(cache_file) as f:
             header = f.read(24)
             if len(header) < 24:
                 return False
@@ -1478,55 +1611,343 @@ def _match_simple_cache_target(cache_file: Path) -> bool:
             if magic != _SIMPLE_CACHE_MAGIC or version != 5 or key_len == 0 or key_len > 16384:
                 return False
             key_bytes = f.read(key_len)
-        key_str = key_bytes.decode("utf-8", errors="ignore").lower()
-        return any(t in key_str for t in _CACHE_KEY_TARGETS)
+        return _match_cache_key_bytes(key_bytes)
+    except PermissionError:
+        raise
     except Exception:
         return False
 
 
-def evict_windows_channels_cache_if_idle() -> int:
-    """Windows 下若微信未运行，精准清理 Chromium Simple Cache 中过期的视频号/LiteApp 脚本缓存，保留登录凭证与 Cookie。"""
-    if sys.platform != "win32" or is_wechat_running():
-        return 0
+def _match_blockfile_cache_target(cache_dir: Path) -> bool:
+    """按 Chromium Blockfile 磁盘缓存格式只读扫描是否包含视频号/LiteApp 脚本缓存键。"""
+    index_path = cache_dir / "index"
+    if not index_path.exists():
+        return False
+    open_files = {}
+    try:
+        with _open_regular_cache_file(index_path) as idx_f:
+            header = idx_f.read(_BLOCKFILE_INDEX_HEADER_SIZE)
+            if len(header) < _BLOCKFILE_INDEX_HEADER_SIZE:
+                return False
+            magic, version = struct.unpack("<II", header[:8])
+            if magic != _BLOCKFILE_INDEX_MAGIC or version not in (0x20000, 0x20001, 0x30000):
+                return False
+            table_len = struct.unpack("<I", header[28:32])[0]
+            if table_len == 0:
+                table_len = 0x10000
+            if table_len > (1 << 20):
+                return False
+            table = idx_f.read(table_len * 4)
+            if len(table) < table_len * 4:
+                return False
 
-    removed = 0
-    profile_roots = []
-    appdata = os.environ.get("APPDATA")
-    localappdata = os.environ.get("LOCALAPPDATA")
-    if appdata:
-        profile_roots.append(Path(appdata) / "Tencent" / "xwechat" / "radium" / "web" / "profiles")
-        profile_roots.append(Path(appdata) / "Tencent" / "WeChat" / "radium" / "web" / "profiles")
-    if localappdata:
-        profile_roots.append(Path(localappdata) / "Tencent" / "xwechat" / "radium" / "web" / "profiles")
-        profile_roots.append(Path(localappdata) / "Tencent" / "WeChat" / "radium" / "web" / "profiles")
-    for root in profile_roots:
-        if not root.is_dir():
-            continue
+        def _read_block(addr: int, length: int) -> bytes:
+            if (addr & 0x80000000) == 0:
+                raise ValueError("invalid blockfile addr")
+            file_type = (addr >> 28) & 7
+            if file_type != 0 and (addr & 0x0C000000) != 0:
+                raise ValueError("invalid blockfile flags")
+            if file_type == 0:
+                file_number = addr & 0x0FFFFFFF
+                name = f"f_{file_number:06x}"
+                offset = 0
+                block_size = 0
+            else:
+                file_number = (addr >> 16) & 255
+                block_size = {2: 256, 3: 1024, 4: 4096}.get(file_type, 0)
+                if not block_size:
+                    raise ValueError("unsupported blockfile type")
+                if length > block_size * (1 + ((addr >> 24) & 3)):
+                    raise ValueError("blockfile read exceeds blocks")
+                name = f"data_{file_number}"
+                offset = 8192 + (addr & 0xFFFF) * block_size
+
+            file_id = (file_type << 28) | file_number
+            fobj = open_files.get(file_id)
+            if fobj is None:
+                fobj = _open_regular_cache_file(cache_dir / name)
+                open_files[file_id] = fobj
+                if file_type != 0:
+                    hdr16 = fobj.read(16)
+                    if len(hdr16) < 16:
+                        raise ValueError("short blockfile header")
+                    d_magic, d_ver, d_fnum, _, d_bsize = struct.unpack("<IIHHI", hdr16)
+                    if (
+                        d_magic != _BLOCKFILE_DATA_MAGIC
+                        or d_ver != 0x20000
+                        or d_fnum != file_number
+                        or d_bsize != block_size
+                    ):
+                        raise ValueError("invalid blockfile data header")
+            fobj.seek(offset)
+            data = fobj.read(length)
+            if len(data) < length:
+                raise ValueError("truncated blockfile read")
+            return data
+
+        visited = set()
+        for off in range(0, len(table), 4):
+            addr = struct.unpack("<I", table[off : off + 4])[0]
+            while addr != 0:
+                if addr in visited or len(visited) >= (1 << 20):
+                    break
+                visited.add(addr)
+                if ((addr >> 28) & 7) != 2:
+                    break
+                entry = _read_block(addr, 256 * (1 + ((addr >> 24) & 3)))
+                state = struct.unpack("<I", entry[20:24])[0]
+                if state == 0:
+                    key_len = struct.unpack("<I", entry[32:36])[0]
+                    long_key = struct.unpack("<I", entry[36:40])[0]
+                    if 0 < key_len <= 16384:
+                        if long_key != 0:
+                            raw_key = _read_block(long_key, key_len + 1)
+                        elif key_len < len(entry) - 96:
+                            raw_key = entry[96 : 96 + key_len + 1]
+                        else:
+                            raw_key = b""
+                        if len(raw_key) == key_len + 1 and raw_key[key_len] == 0:
+                            if _match_cache_key_bytes(raw_key[:key_len]):
+                                return True
+                addr = struct.unpack("<I", entry[4:8])[0]
+        return False
+    except PermissionError:
+        raise
+    except Exception:
+        return False
+    finally:
+        for fobj in open_files.values():
+            try:
+                fobj.close()
+            except Exception:
+                pass
+
+
+def _new_liteapp_cache_backup_dir(profile_dir: Path) -> Path:
+    backup_root = profile_dir / _LITEAPP_CACHE_BACKUP_DIR
+    backup_root.mkdir(parents=True, exist_ok=True)
+    if not _is_real_dir(backup_root):
+        raise ValueError(f"invalid cache backup root: {backup_root}")
+    backup_dir = backup_root / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    backup_dir.mkdir(parents=True, exist_ok=False)
+    return backup_dir
+
+
+def _backup_simple_cache_entry(entry_0: Path, profile_dir: Path) -> tuple[int, str | None]:
+    prefix = entry_0.name[:-2]
+    cache_data = entry_0.parent
+    sources = []
+    for suffix in ("_0", "_1", "_s"):
+        target = cache_data / f"{prefix}{suffix}"
         try:
-            profiles = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
-        except Exception:
+            st = os.lstat(target)
+            if stat.S_ISREG(st.st_mode):
+                sources.append(target)
+        except FileNotFoundError:
             continue
+    if not sources:
+        return 0, None
+    backup_dir = _new_liteapp_cache_backup_dir(profile_dir)
+    moved = []
+    try:
+        for src in sources:
+            dst = backup_dir / src.name
+            os.rename(src, dst)
+            moved.append((src, dst))
+    except Exception:
+        for src, dst in reversed(moved):
+            try:
+                if not src.exists():
+                    os.rename(dst, src)
+            except Exception:
+                pass
+        raise
+    return len(moved), str(backup_dir)
+
+
+def _backup_blockfile_cache_dir(cache_data: Path, profile_dir: Path) -> str:
+    backup_dir = _new_liteapp_cache_backup_dir(profile_dir)
+    os.rename(cache_data, backup_dir / "Cache_Data")
+    return str(backup_dir)
+
+
+def _get_wechat_profile_roots() -> list[Path]:
+    roots = []
+    if sys.platform == "darwin":
+        roots.append(
+            Path.home()
+            / "Library"
+            / "Containers"
+            / "com.tencent.xinWeChat"
+            / "Data"
+            / "Documents"
+            / "app_data"
+            / "radium"
+            / "web"
+            / "profiles"
+        )
+    elif sys.platform == "win32":
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            base = os.environ.get(env_key)
+            if not base:
+                continue
+            roots.append(Path(base) / "Tencent" / "xwechat" / "radium" / "web" / "profiles")
+            roots.append(Path(base) / "Tencent" / "WeChat" / "radium" / "web" / "profiles")
+    deduped = []
+    seen = set()
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(r)
+    return deduped
+
+
+def prepare_channels_liteapp_cache(profile_roots=None) -> dict:
+    """跨平台扫描并备份移走阻断注入的微信 LiteApp/视频号磁盘缓存，保留登录态与 Cookie。"""
+    wechat_version = detect_wechat_version()
+    roots = [Path(r) for r in profile_roots] if profile_roots is not None else _get_wechat_profile_roots()
+    running = is_wechat_running()
+
+    evicted = 0
+    backup_dirs = []
+    tcc_blocked = False
+    errors = []
+
+    if sys.platform == "win32" and running:
+        has_existing_root = False
+        for root in roots:
+            try:
+                if _is_real_dir(root):
+                    has_existing_root = True
+                    break
+            except PermissionError:
+                tcc_blocked = True
+        if has_existing_root:
+            return {
+                "status": "deferred",
+                "evicted": 0,
+                "backup_dirs": [],
+                "wechat_version": wechat_version,
+                "message": "检测到微信正在运行，请先彻底退出微信（含托盘/后台进程），助手将在退出后自动清理旧版 LiteApp 缓存。",
+            }
+
+    for root in roots:
+        try:
+            if not _is_real_dir(root):
+                continue
+            profiles = list(root.iterdir())
+        except PermissionError:
+            tcc_blocked = True
+            continue
+        except Exception as ex:
+            errors.append(str(ex))
+            continue
+
         for prof in profiles:
-            cache_data = prof / "Cache" / "Cache_Data"
-            if not cache_data.is_dir():
+            if prof.name == _LITEAPP_CACHE_BACKUP_DIR:
                 continue
             try:
+                if not _is_real_dir(prof):
+                    continue
+                cache_root = prof / "Cache"
+                cache_data = cache_root / "Cache_Data"
+                if not (_is_real_dir(cache_root) and _is_real_dir(cache_data)):
+                    continue
+
+                if _match_blockfile_cache_target(cache_data):
+                    if running:
+                        return {
+                            "status": "deferred",
+                            "evicted": evicted,
+                            "backup_dirs": backup_dirs,
+                            "wechat_version": wechat_version,
+                            "message": "检测到微信正在运行且存在旧版 LiteApp 缓存，请先彻底退出微信（macOS 使用 Command+Q），助手将自动完成清理。",
+                        }
+                    bdir = _backup_blockfile_cache_dir(cache_data, prof)
+                    backup_dirs.append(bdir)
+                    evicted += 1
+                    continue
+
                 entries = list(cache_data.iterdir())
-            except Exception:
-                continue
-            for entry in entries:
-                if entry.is_file() and re.fullmatch(r"[0-9a-f]{16}_0", entry.name):
+                for entry in entries:
+                    if not (re.fullmatch(r"[0-9a-f]{16}_0", entry.name)):
+                        continue
+                    try:
+                        st = os.lstat(entry)
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                    except FileNotFoundError:
+                        continue
                     if _match_simple_cache_target(entry):
-                        prefix = entry.name[:-2]
-                        for suffix in ("_0", "_1", "_s"):
-                            target = cache_data / f"{prefix}{suffix}"
-                            if target.is_file():
-                                try:
-                                    target.unlink()
-                                    removed += 1
-                                except Exception:
-                                    pass
-    return removed
+                        if running:
+                            return {
+                                "status": "deferred",
+                                "evicted": evicted,
+                                "backup_dirs": backup_dirs,
+                                "wechat_version": wechat_version,
+                                "message": "检测到微信正在运行且存在旧版 LiteApp 缓存，请先彻底退出微信（macOS 使用 Command+Q），助手将自动完成清理。",
+                            }
+                        cnt, bdir = _backup_simple_cache_entry(entry, prof)
+                        if cnt:
+                            evicted += cnt
+                            if bdir:
+                                backup_dirs.append(bdir)
+            except PermissionError:
+                tcc_blocked = True
+            except Exception as ex:
+                errors.append(str(ex))
+
+        if not running and wechat_version and not tcc_blocked:
+            try:
+                marker_path = root / _LITEAPP_CACHE_VERSION_FILE
+                marker_path.write_text(f"{wechat_version}\n", encoding="utf-8")
+            except Exception:
+                pass
+
+    if evicted > 0:
+        return {
+            "status": "evicted",
+            "evicted": evicted,
+            "backup_dirs": backup_dirs,
+            "wechat_version": wechat_version,
+            "message": f"已自动备份移走 {evicted} 个旧版视频号/LiteApp 缓存条目，重新打开微信即可生效。",
+        }
+    if tcc_blocked:
+        return {
+            "status": "tcc_blocked",
+            "evicted": 0,
+            "backup_dirs": backup_dirs,
+            "wechat_version": wechat_version,
+            "message": (
+                "macOS 系统沙盒保护（TCC）拦截了自动读取微信缓存目录。"
+                "请先使用 Command+Q 退出微信，然后通过访达 (Finder) 按 Command+Shift+G 前往 "
+                "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium 手动移走 cache 与 web/profiles。"
+            ),
+        }
+    if errors:
+        return {
+            "status": "error",
+            "evicted": 0,
+            "backup_dirs": backup_dirs,
+            "wechat_version": wechat_version,
+            "message": "；".join(errors),
+        }
+    return {
+        "status": "clean",
+        "evicted": 0,
+        "backup_dirs": backup_dirs,
+        "wechat_version": wechat_version,
+        "message": "未发现阻断注入的旧版 LiteApp 缓存。",
+    }
+
+
+def evict_windows_channels_cache_if_idle() -> int:
+    """Windows 下若微信未运行，精准清理 Chromium Blockfile / Simple Cache 中过期的视频号/LiteApp 脚本缓存，保留登录凭证与 Cookie。"""
+    if sys.platform != "win32" or is_wechat_running():
+        return 0
+    res = prepare_channels_liteapp_cache()
+    return int(res.get("evicted", 0))
 
 
 @channels_bp.route("/clear-cache", methods=["POST"])

@@ -43,6 +43,7 @@
     require: null,
     wrapped: new WeakSet(),
     navigationUnsub: null,
+    routerUnsub: null,
 
     capture() {
       const chunks = window.webpackChunk;
@@ -103,11 +104,23 @@
         finderGetFeedH5Url: [WXE.Events.GetFeedH5Url, handleData],
         finderUserPage: [
           WXE.Events.UserFeedsLoaded,
-          (res) => ({
-            feeds: res && res.data && res.data.object,
-            lastBuffer: res && res.data && res.data.lastBuffer,
-            raw: res && res.data,
-          }),
+          (res, args) => {
+            const req = args && args[0];
+            const data = res && res.data;
+            const list = (data && data.object) || [];
+            const firstContact = list[0] && list[0].contact;
+            const username =
+              (req && req.username) ||
+              (data && data.contact && data.contact.username) ||
+              (firstContact && firstContact.username) ||
+              "";
+            return {
+              username,
+              feeds: list,
+              lastBuffer: (data && data.lastBuffer) || "",
+              raw: data,
+            };
+          },
         ],
         finderLiveUserPage: [WXE.Events.LiveUserFeedsLoaded, handleObject],
         finderGetLiveInfo: [WXE.Events.LiveProfileLoaded, handleData],
@@ -134,7 +147,7 @@
             async value(...args) {
               const result = await Reflect.apply(original, this, args);
               try {
-                WXU.emit(event, extract(result));
+                WXU.emit(event, extract(result, args));
               } catch (e) {
                 console.warn("[LiteAppRuntime] emit failed:", name, e);
               }
@@ -187,6 +200,15 @@
             applyLiteAppFeed(feed, false);
           }
         });
+      }
+      const router = this.app && this.app.config && this.app.config.globalProperties && this.app.config.globalProperties.$router;
+      if (router && typeof router.afterEach === "function" && !this.routerUnsub) {
+        const unsub = router.afterEach((to) => {
+          if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+            window.dispatchEvent(new CustomEvent("wx-liteapp-route-change", { detail: { to } }));
+          }
+        });
+        this.routerUnsub = typeof unsub === "function" ? unsub : () => {};
       }
     },
 
@@ -241,6 +263,7 @@
         await new Promise((r) => setTimeout(r, 100));
       }
       this.app = document.querySelector("#app").__vue_app__;
+      window.__wx_liteapp_app__ = this.app;
       if (document.readyState !== "loading") {
         WXE.emit(WXE.Events.DOMContentLoaded, { href: location.href });
       }
@@ -271,7 +294,7 @@
     return out;
   }
 
-  function dispatchBridgePayload(urlHint, respJson) {
+  function dispatchBridgePayload(urlHint, respJson, reqParams) {
     try {
       const raw = typeof respJson === "string" ? JSON.parse(respJson) : respJson;
       if (!raw || typeof raw !== "object") return;
@@ -284,7 +307,14 @@
       } else if (hint.includes("findergetrecommend") && Array.isArray(data.object)) {
         WXU.emit(WXE.Events.RecommendFeedsLoaded, data.object);
       } else if (hint.includes("finderuserpage") && Array.isArray(data.object)) {
+        const firstContact = data.object[0] && data.object[0].contact;
+        const username =
+          (reqParams && (reqParams.username || (reqParams.data && reqParams.data.username))) ||
+          (data.contact && data.contact.username) ||
+          (firstContact && firstContact.username) ||
+          "";
         WXU.emit(WXE.Events.UserFeedsLoaded, {
+          username,
           feeds: data.object,
           lastBuffer: data.lastBuffer || data.last_buffer || "",
           raw: data,
@@ -302,7 +332,7 @@
             try {
               const respJson = res && ((res.jsapi_resp && res.jsapi_resp.resp_json) || res.resp_json);
               if (respJson) {
-                dispatchBridgePayload((params && (params.url || params.name)) || apiName, respJson);
+                dispatchBridgePayload((params && (params.url || params.name)) || apiName, respJson, params);
               }
             } catch (_) {}
             return callback.apply(this, arguments);

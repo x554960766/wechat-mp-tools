@@ -17,7 +17,7 @@ from pathlib import Path
 from backend.runtime import app_dir
 
 # ── 版本号 ────────────────────────────────────────────────
-APP_VERSION = "2.3.11"
+APP_VERSION = "2.4.0"
 
 # ── 路径配置 ──────────────────────────────────────────────
 SCRIPT_DIR = app_dir()

@@ -153,14 +153,19 @@
     var label = author.nickname || author.username;
     var cap = MAX_ITEMS_PER_AUTHOR > 0 ? MAX_ITEMS_PER_AUTHOR : Infinity;
     while (!isCancelled() && !circuitOpen) {
-      var r = await callWithRetry("finderUserPage", function () {
-        return WXU.API.finderUserPage({
-          username: author.username,
-          finderUsername: my_username || author.username,
-          lastBuffer: marker,
-          needFansCount: 0,
-          objectId: "0",
-        });
+      var r = await callWithRetry("finderUserPage", async function () {
+        window.__wx_internal_user_page_calls__ = (window.__wx_internal_user_page_calls__ || 0) + 1;
+        try {
+          return await WXU.API.finderUserPage({
+            username: author.username,
+            finderUsername: my_username || author.username,
+            lastBuffer: marker,
+            needFansCount: 0,
+            objectId: "0",
+          });
+        } finally {
+          window.__wx_internal_user_page_calls__ = Math.max(0, (window.__wx_internal_user_page_calls__ || 1) - 1);
+        }
       }, { author: label });
       if (!r || r.errCode !== 0) {
         noteFailure(); // 该作者拉取失败，跳过，不中断整体（熔断由 circuitOpen 统一接管）

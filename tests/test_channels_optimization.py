@@ -111,6 +111,8 @@ export { nav, workerCall };
         self.assertIn("https://liteapp.weixin.qq.com", once)
         self.assertIn("https://channels.weixin.qq.com", once)
         self.assertIn("src/liteapp_runtime.js", once)
+        self.assertIn("src/profile.js", once)
+        self.assertIn("crossOrigin", once)
 
         node = shutil.which("node")
         if node:
@@ -284,6 +286,122 @@ class TestBackendPersistenceAndRoutes(unittest.TestCase):
                     ChannelsAddon._flask_url("/api/channels/download"),
                     "http://127.0.0.1:5207/api/channels/download",
                 )
+
+    @staticmethod
+    def _build_blockfile_cache(cache_dir: Path, key_bytes: bytes):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        # 368-byte Blockfile index header + 4-slot hash table
+        index_hdr = bytearray(368)
+        struct.pack_into("<II", index_hdr, 0, 0xC103CAC3, 0x20000)
+        struct.pack_into("<I", index_hdr, 28, 4)  # table_len = 4
+        entry_addr = 0x80000000 | (2 << 28) | (1 << 16) | 0  # blockfile data_1, block 0, 1 block (256B)
+        table = struct.pack("<IIII", entry_addr, 0, 0, 0)
+        (cache_dir / "index").write_bytes(bytes(index_hdr) + table)
+
+        # data_1 header (8192 bytes) + 1 block (256 bytes)
+        data_hdr = bytearray(8192)
+        struct.pack_into("<IIHHI", data_hdr, 0, 0xC104CAC3, 0x20000, 1, 0, 256)
+        block = bytearray(256)
+        struct.pack_into("<I", block, 4, 0)  # next = 0
+        struct.pack_into("<I", block, 20, 0)  # state = ENTRY_NORMAL (0)
+        struct.pack_into("<I", block, 32, len(key_bytes))
+        struct.pack_into("<I", block, 36, 0)  # inline key
+        block[96 : 96 + len(key_bytes) + 1] = key_bytes + b"\x00"
+        (cache_dir / "data_1").write_bytes(bytes(data_hdr) + bytes(block))
+
+    def test_blockfile_cache_detection_and_backup_eviction(self):
+        import backend.channels as ch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "profiles"
+            prof = root / "Default"
+            cache_data = prof / "Cache" / "Cache_Data"
+            cookies = prof / "Network" / "Cookies"
+            cookies.parent.mkdir(parents=True, exist_ok=True)
+            cookies.write_bytes(b"cookie-keep")
+
+            self._build_blockfile_cache(
+                cache_data,
+                b"1/0/https://res.wx.qq.com/t/wx_fed/cdn_libs/res/libpag/4.3.48/libpag.min.js",
+            )
+            with (
+                mock.patch("backend.channels.is_wechat_running", return_value=False),
+                mock.patch("backend.channels.detect_wechat_version", return_value="4.2.0.100"),
+            ):
+                res = ch.prepare_channels_liteapp_cache([root])
+                self.assertEqual(res["status"], "evicted")
+                self.assertEqual(res["evicted"], 1)
+                self.assertFalse(cache_data.exists())
+                self.assertEqual(len(res["backup_dirs"]), 1)
+                self.assertTrue((Path(res["backup_dirs"][0]) / "Cache_Data" / "index").exists())
+                self.assertEqual(cookies.read_bytes(), b"cookie-keep")
+                self.assertEqual((root / ".wxchannels-liteapp-sdk-version").read_text("utf-8").strip(), "4.2.0.100")
+
+            # Miss case should remain clean
+            miss_root = Path(td) / "profiles_miss"
+            miss_cache = miss_root / "Default" / "Cache" / "Cache_Data"
+            self._build_blockfile_cache(miss_cache, b"1/0/https://example.com/static/logo.png")
+            with (
+                mock.patch("backend.channels.is_wechat_running", return_value=False),
+                mock.patch("backend.channels.detect_wechat_version", return_value="4.2.0.100"),
+            ):
+                res_miss = ch.prepare_channels_liteapp_cache([miss_root])
+                self.assertEqual(res_miss["status"], "clean")
+                self.assertEqual(res_miss["evicted"], 0)
+                self.assertTrue(miss_cache.exists())
+
+    def test_macos_simple_cache_eviction_and_deferred_status(self):
+        import backend.channels as ch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "profiles"
+            prof = root / "Default"
+            cache_data = prof / "Cache" / "Cache_Data"
+            cache_data.mkdir(parents=True)
+
+            key_hit = b"1/0/https://res.wx.qq.com/t/wx_fed/cdn_libs/res/libpag/4.3.48/libpag.min.js"
+            hdr_hit = struct.pack("<QIIIQ", 0xFCFB6D1BA7725C30, 5, len(key_hit), 0, 0)
+            (cache_data / "a1b2c3d4e5f60001_0").write_bytes(hdr_hit + key_hit + b"payload")
+            (cache_data / "a1b2c3d4e5f60001_s").write_bytes(b"meta")
+
+            key_keep = b"1/0/https://example.com/other.png"
+            hdr_keep = struct.pack("<QIIIQ", 0xFCFB6D1BA7725C30, 5, len(key_keep), 0, 0)
+            (cache_data / "a1b2c3d4e5f60002_0").write_bytes(hdr_keep + key_keep + b"keep")
+
+            # Deferred when WeChat is running on macOS and matching cache exists
+            with (
+                mock.patch("backend.channels.sys.platform", "darwin"),
+                mock.patch("backend.channels.is_wechat_running", return_value=True),
+                mock.patch("backend.channels.detect_wechat_version", return_value="4.2.0"),
+            ):
+                res_def = ch.prepare_channels_liteapp_cache([root])
+                self.assertEqual(res_def["status"], "deferred")
+                self.assertTrue((cache_data / "a1b2c3d4e5f60001_0").exists())
+
+            # Evicted to backup directory once WeChat exits
+            with (
+                mock.patch("backend.channels.sys.platform", "darwin"),
+                mock.patch("backend.channels.is_wechat_running", return_value=False),
+                mock.patch("backend.channels.detect_wechat_version", return_value="4.2.0"),
+            ):
+                res_ev = ch.prepare_channels_liteapp_cache([root])
+                self.assertEqual(res_ev["status"], "evicted")
+                self.assertEqual(res_ev["evicted"], 2)
+                self.assertFalse((cache_data / "a1b2c3d4e5f60001_0").exists())
+                self.assertFalse((cache_data / "a1b2c3d4e5f60001_s").exists())
+                self.assertTrue((cache_data / "a1b2c3d4e5f60002_0").exists())
+                bdir = Path(res_ev["backup_dirs"][0])
+                self.assertTrue((bdir / "a1b2c3d4e5f60001_0").exists())
+                self.assertTrue((bdir / "a1b2c3d4e5f60001_s").exists())
+
+            # TCC PermissionError surfaced cleanly
+            with (
+                mock.patch("backend.channels.sys.platform", "darwin"),
+                mock.patch("backend.channels.is_wechat_running", return_value=False),
+                mock.patch("pathlib.Path.iterdir", side_effect=PermissionError(1, "Operation not permitted")),
+            ):
+                res_tcc = ch.prepare_channels_liteapp_cache([root])
+                self.assertEqual(res_tcc["status"], "tcc_blocked")
 
 
 class TestCDNFallbackParserAndDecrypt(unittest.TestCase):
@@ -658,6 +776,370 @@ setTimeout(() => {
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("LITEAPP_RUNTIME_OK", res.stdout)
 
+    def test_utils_get_queries_edge_cases(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node 未安装")
+
+        query_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const ctx = {
+  window: { location: { origin: "https://channels.weixin.qq.com", href: "https://channels.weixin.qq.com/web/pages/home" }, addEventListener() {} },
+  document: { addEventListener() {}, querySelector() { return null; }, getElementById() { return null; }, head: { appendChild() {} } },
+  location: { origin: "https://channels.weixin.qq.com", href: "https://channels.weixin.qq.com/web/pages/home" },
+  MutationObserver: class { observe() {} disconnect() {} },
+  URL,
+  console,
+  weui: { topTips() {}, toast() {} },
+};
+ctx.window.document = ctx.document;
+ctx.globalThis = ctx;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/lib/mitt.umd.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/eventbus.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/utils.js", "utf8"), ctx);
+
+const norm = (obj) => JSON.parse(JSON.stringify(obj));
+assert.deepStrictEqual(norm(ctx.WXU.get_queries("https://liteapp.weixin.qq.com/a/finder/wxalite123/index.html")), {});
+assert.deepStrictEqual(
+  norm(ctx.WXU.get_queries("https://liteapp.weixin.qq.com/a/finder/wxalite123/index.html#/profile?username=v2_x&token=a=b%2B1")),
+  { username: "v2_x", token: "a=b+1" },
+);
+assert.deepStrictEqual(
+  norm(ctx.WXU.get_queries("https://channels.weixin.qq.com/web/pages/profile?username=u1&foo=bar")),
+  { username: "u1", foo: "bar" },
+);
+console.log("GET_QUERIES_OK");
+"""
+        res = subprocess.run([node, "-e", query_harness], cwd=str(PROJECT_ROOT), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("GET_QUERIES_OK", res.stdout)
+
+    def test_liteapp_profile_sync_spa_mount_fallback_and_author_switch(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node 未安装")
+
+        spa_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+function makeNode(tag, cls = "", id = "") {
+  const children = [];
+  let _html = "";
+  const node = {
+    tagName: tag.toUpperCase(),
+    className: cls,
+    id,
+    nodeType: 1,
+    children,
+    style: {},
+    innerText: "",
+    title: "",
+    disabled: false,
+    onclick: null,
+    parentElement: null,
+    parentNode: null,
+    get innerHTML() { return _html; },
+    set innerHTML(v) {
+      _html = String(v || "");
+      children.length = 0;
+      const idMatches = _html.matchAll(/id=["']([^"']+)["']/g);
+      for (const m of idMatches) {
+        const ch = makeNode("button", "", m[1]);
+        ch.parentElement = this;
+        ch.parentNode = this;
+        children.push(ch);
+      }
+    },
+    appendChild(ch) {
+      ch.parentElement = this;
+      ch.parentNode = this;
+      children.push(ch);
+      return ch;
+    },
+    removeChild(ch) {
+      const i = children.indexOf(ch);
+      if (i !== -1) children.splice(i, 1);
+      ch.parentElement = null;
+      ch.parentNode = null;
+      return ch;
+    },
+    insertAdjacentHTML() {},
+    addEventListener() {},
+    setAttribute(k, v) { if (k === "id") this.id = v; },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches && cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    matches(sel) {
+      const classes = String(this.className || "").split(/\s+/).filter(Boolean);
+      return sel.split(",").some((part) => {
+        const trimmed = part.trim();
+        if (trimmed === '[class*="opr-area"]') {
+          return String(this.className || "").includes("opr-area");
+        }
+        if (trimmed.startsWith("#")) {
+          return this.id === trimmed.slice(1);
+        }
+        const last = trimmed.split(/\s+/).pop() || "";
+        const req = last.split(".").filter(Boolean);
+        return req.length > 0 && req.every((c) => classes.includes(c));
+      });
+    },
+    querySelector(sel) {
+      if (sel.includes(" ") && !sel.startsWith("[")) {
+        const parts = sel.trim().split(/\s+/);
+        if (parts.length === 2) {
+          for (const outer of this.querySelectorAll(parts[0])) {
+            const inner = outer.querySelector(parts[1]);
+            if (inner) return inner;
+          }
+          return null;
+        }
+      }
+      for (const ch of children) {
+        if (ch.matches && ch.matches(sel)) return ch;
+        const deep = ch.querySelector && ch.querySelector(sel);
+        if (deep) return deep;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      for (const ch of children) {
+        if (ch.matches && ch.matches(sel)) out.push(ch);
+        if (ch.querySelectorAll) out.push(...ch.querySelectorAll(sel));
+      }
+      return out;
+    },
+  };
+  return node;
+}
+
+const makeFeed = (id, username) => ({
+  id,
+  objectNonceId: "nonce_" + id,
+  createtime: 1700000001,
+  contact: { username, nickname: "作者_" + username, headUrl: "https://h" },
+  objectDesc: {
+    mediaType: 4,
+    description: "视频_" + id,
+    media: [{ url: "https://cdn.example.com/" + id, urlToken: "?tk=1", coverUrl: "https://c", decodeKey: "888", spec: [] }],
+  },
+});
+
+const feedA = makeFeed("f_A1", "author_A");
+const feedB = makeFeed("f_B1", "author_B");
+const feedHarvest = makeFeed("f_H1", "author_harvest");
+const sampleHomeFeed = makeFeed("f_home_1", "home_author");
+
+const syncRequests = [];
+class FakeXHR {
+  open(m, u) { this.method = m; this.url = u; }
+  setRequestHeader() {}
+  send(body) {
+    const parsed = body ? JSON.parse(body) : null;
+    if (this.url.endsWith("/__wx_channels_api/sync-feed")) {
+      syncRequests.push(parsed);
+      this.status = 200;
+      this.responseText = JSON.stringify({ code: 0, success: true });
+    } else if (this.url.endsWith("/__wx_channels_api/synced-feed-ids")) {
+      this.status = 200;
+      this.responseText = JSON.stringify({ code: 0, data: {} });
+    } else {
+      this.status = 200;
+      this.responseText = JSON.stringify({ code: 0, data: true });
+    }
+    this.onload && this.onload();
+  }
+}
+
+class FinderApi {
+  async finderInit() { return { data: { mainFinderUsername: "me_finder", ok: true } }; }
+  async finderGetCommentDetail(p) { return { data: { object: { ...sampleHomeFeed, detailLoaded: p.objectid } } }; }
+  async finderGetFollowList() { return { errCode: 0, data: { contactList: [{ username: "author_harvest", nickname: "采" }], continueFlag: 0, lastBuffer: "" } }; }
+  async finderUserPage(p) {
+    if (p.username === "author_A") return { errCode: 0, data: { object: [feedA], lastBuffer: "" } };
+    if (p.username === "author_B") return { errCode: 0, data: { object: [feedB], lastBuffer: "" } };
+    if (p.username === "author_harvest") return { errCode: 0, data: { object: [feedHarvest], lastBuffer: "" } };
+    return { errCode: 0, data: { object: [], lastBuffer: "" } };
+  }
+}
+const apiInstance = new FinderApi();
+
+const routeRef = { value: { name: "FinderHome", path: "/home", query: {}, params: {} } };
+const afterEachCallbacks = [];
+const router = {
+  currentRoute: routeRef,
+  afterEach(cb) { afterEachCallbacks.push(cb); return () => {}; },
+  push(nextRoute) {
+    routeRef.value = nextRoute;
+    afterEachCallbacks.forEach((cb) => cb(nextRoute));
+  },
+};
+const homeStore = { flowCurrentFeed: sampleHomeFeed, $onAction() { return () => {}; } };
+const appEl = makeNode("div", "", "app");
+appEl.__vue_app__ = {
+  config: {
+    globalProperties: {
+      $router: router,
+      $pinia: {
+        _s: new Map([
+          ["feed", { feed: sampleHomeFeed }],
+          ["home", homeStore],
+          ["me", { finderUsername: "me_finder" }],
+        ]),
+      },
+    },
+  },
+};
+
+const headEl = makeNode("head");
+const bodyEl = makeNode("body");
+bodyEl.appendChild(appEl);
+
+const observers = [];
+class FakeMutationObserver {
+  constructor(cb) { this.cb = cb; observers.push(this); }
+  observe() {}
+  disconnect() {}
+}
+function triggerAllObservers() {
+  observers.forEach((o) => o.cb([], o));
+}
+
+const winListeners = {};
+const ctx = {
+  window: {
+    location: { origin: "https://liteapp.weixin.qq.com", pathname: "/a/finder/wxalite28e098851253e34f4777f7ca024236fd/index.html", href: "https://liteapp.weixin.qq.com/a/finder/wxalite28e098851253e34f4777f7ca024236fd/index.html" },
+    addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+    dispatchEvent(ev) { (winListeners[ev.type] || []).forEach((fn) => fn(ev)); },
+    __wx_channels_api_base__: "https://channels.weixin.qq.com",
+    webpackChunk: {
+      push(entry) {
+        entry[2](Object.assign((id) => {
+          if (id === "api") return { FinderApi };
+          if (id === "svc") return { svc: apiInstance };
+          return {};
+        }, {
+          m: {
+            api: { toString: () => "async finderGetCommentDetail(){} async finderInit(){}" },
+            svc: { toString: () => "async finderPcFlow(){} getRecommendTabsFromService(){}" },
+          },
+        }));
+      },
+    },
+  },
+  document: {
+    readyState: "complete",
+    head: headEl,
+    body: bodyEl,
+    documentElement: bodyEl,
+    addEventListener() {},
+    createElement(tag) { return makeNode(tag); },
+    getElementById(id) { return bodyEl.querySelector("#" + id); },
+    querySelector(sel) { return bodyEl.querySelector(sel); },
+    querySelectorAll(sel) { return bodyEl.querySelectorAll(sel); },
+  },
+  CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init && init.detail; } },
+  XMLHttpRequest: FakeXHR,
+  fetch: () => Promise.resolve({ ok: true }),
+  MutationObserver: FakeMutationObserver,
+  URL,
+  URLSearchParams,
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  weui: { topTips() {}, toast() {} },
+  WUI: {
+    DropdownMenu: () => ({ show() {}, hide() {}, ui: { $trigger: { onMouseEnter() {}, onMouseLeave() {} } } }),
+    Menu: Object.assign(() => ({ setChildren() {} }), { setTemplate() {} }),
+    MenuItem: Object.assign(() => ({}), { setTemplate() {}, setIndicatorTemplate() {} }),
+  },
+};
+ctx.location = ctx.window.location;
+ctx.window.document = ctx.document;
+ctx.globalThis = ctx;
+
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/lib/mitt.umd.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/eventbus.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/utils.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/components.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/liteapp_runtime.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/profile.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/automation.js", "utf8"), ctx);
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  await wait(150);
+
+  // Scenario A: Home route -> no profile buttons or floating bar; automation call doesn't pollute profile cache
+  assert.strictEqual(ctx.document.getElementById("wx-sync-author-btn"), null);
+  assert.strictEqual(ctx.document.getElementById("wx-profile-floating-bar"), null);
+  ctx.window.__wx_internal_user_page_calls__ = 1;
+  await apiInstance.finderUserPage({ username: "author_harvest" });
+  ctx.window.__wx_internal_user_page_calls__ = 0;
+
+  // Scenario B: Navigate to FinderProfile author_A with .opr-area
+  const oprA = makeNode("div", "opr-area");
+  appEl.appendChild(oprA);
+  router.push({ name: "FinderProfile", path: "/profile", query: { username: "author_A" }, params: {} });
+  await apiInstance.finderUserPage({ username: "author_A" });
+  triggerAllObservers();
+  await wait(120);
+
+  const syncBtnA = ctx.document.getElementById("wx-sync-author-btn");
+  assert.ok(syncBtnA, "#wx-sync-author-btn must mount inside .opr-area on LiteApp profile");
+  assert.ok(ctx.document.getElementById("wx-batch-download-btn"), "#wx-batch-download-btn must mount");
+  assert.strictEqual(ctx.document.getElementById("wx-profile-floating-bar"), null);
+
+  await syncBtnA.onclick();
+  assert.ok(syncRequests.length >= 1, "sync-feed must be called for author_A");
+  assert.strictEqual(syncRequests[0].username, "author_A");
+  assert.deepStrictEqual(syncRequests[0].feeds.map((f) => f.id), ["f_A1"]);
+
+  // Scenario C: Switch to author_B with NO .opr-area -> fallback floating bar appears, cache isolated from author_A
+  syncRequests.length = 0;
+  appEl.removeChild(oprA);
+  router.push({ name: "FinderProfile", path: "/profile", query: { username: "author_B" }, params: {} });
+  triggerAllObservers();
+  await wait(950);
+
+  const floatBar = ctx.document.getElementById("wx-profile-floating-bar");
+  const floatSync = ctx.document.getElementById("wx-profile-float-sync");
+  assert.ok(floatBar && floatSync, "floating fallback bar must appear when .opr-area is absent on profile route");
+
+  await floatSync.onclick();
+  assert.ok(syncRequests.length >= 1, "sync-feed must be called for author_B");
+  assert.strictEqual(syncRequests[0].username, "author_B");
+  assert.deepStrictEqual(syncRequests[0].feeds.map((f) => f.id), ["f_B1"]);
+
+  // Scenario D: Navigate back to /home -> floating bar must disappear
+  router.push({ name: "FinderHome", path: "/home", query: {}, params: {} });
+  await wait(50);
+  assert.strictEqual(ctx.document.getElementById("wx-profile-floating-bar"), null);
+
+  console.log("LITEAPP_PROFILE_SPA_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run([node, "-e", spa_harness], cwd=str(PROJECT_ROOT), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("LITEAPP_PROFILE_SPA_OK", res.stdout)
+
 
 class TestChannelsCookieAcquisitionRoute(unittest.TestCase):
     def setUp(self):
@@ -769,6 +1251,28 @@ class TestWindowsCertInstallAndProxyGuidance(unittest.TestCase):
             self.assertFalse(sdata["cert_installed"])
             self.assertIn("超时", sdata["warning"])
             self.assertEqual(sdata["download_url"], "/api/channels/proxy/download-cert")
+
+    def test_macos_cert_install_surfaces_security_and_osascript_errors(self):
+        import backend.mitm_proxy as mp
+        with mock.patch.object(mp.sys, "platform", "darwin"), \
+             mock.patch.object(mp, "check_cert_trusted", return_value=False), \
+             mock.patch.object(
+                 mp.subprocess,
+                 "run",
+                 side_effect=[
+                     mock.MagicMock(returncode=1, stderr="User interaction is not allowed", stdout=""),
+                     mock.MagicMock(returncode=1, stderr="User canceled.", stdout=""),
+                 ],
+             ) as run_mock:
+            ok = mp.install_system_cert(Path("/tmp/ca.crt"))
+            self.assertFalse(ok)
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(run_mock.call_args_list[0][1]["timeout"], 30)
+            self.assertEqual(run_mock.call_args_list[1][1]["timeout"], 45)
+            err = mp.get_last_cert_install_error()
+            self.assertIn("User interaction is not allowed", err)
+            self.assertIn("User canceled.", err)
+            self.assertIn("ca.crt", err)
 
 
 if __name__ == "__main__":
