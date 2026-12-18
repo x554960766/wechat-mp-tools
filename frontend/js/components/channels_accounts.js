@@ -71,7 +71,11 @@ const ChannelsAccountsPage = {
                         👥 已收藏创作者
                         <span id="favorites-count-badge" class="badge" style="background: var(--primary); color: white; font-size: 0.8rem; border-radius: 20px; padding: 2px 8px;">0</span>
                     </h3>
-                    <button class="btn btn-secondary btn-sm" onclick="ChannelsAccountsPage.loadFavorites()" style="font-size: 0.85rem; padding: 6px 12px; font-weight: 500;">🔄 刷新列表</button>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                        <input type="text" id="favorites-search-input" class="form-input" placeholder="筛选作者昵称 / ID..." style="width:190px;padding:6px 10px;font-size:0.85rem;" oninput="ChannelsAccountsPage.renderFavoritesGrid()">
+                        <button class="btn btn-secondary btn-sm" onclick="Router.navigate('channels_hub')" style="font-size: 0.85rem; padding: 6px 12px; font-weight: 500;">📥 采集与队列</button>
+                        <button class="btn btn-secondary btn-sm" onclick="ChannelsAccountsPage.loadFavorites()" style="font-size: 0.85rem; padding: 6px 12px; font-weight: 500;">🔄 刷新列表</button>
+                    </div>
                 </div>
 
                 <!-- 创作者网格 -->
@@ -297,11 +301,16 @@ const ChannelsAccountsPage = {
         const empty = document.getElementById('favorites-empty');
         const badge = document.getElementById('favorites-count-badge');
 
+        const q = (document.getElementById('favorites-search-input')?.value || '').trim().toLowerCase();
+        const filtered = q
+            ? this.favorites.filter(f => `${f.nickname || ''} ${f.username || ''}`.toLowerCase().includes(q))
+            : this.favorites;
+
         if (badge) badge.textContent = this.favorites.length;
 
         if (!grid || !empty) return;
 
-        if (this.favorites.length === 0) {
+        if (filtered.length === 0) {
             grid.style.display = 'none';
             empty.style.display = 'block';
             return;
@@ -312,7 +321,7 @@ const ChannelsAccountsPage = {
 
         const defaultAvatar = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23888'><path d='M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z'/></svg>";
 
-        grid.innerHTML = this.favorites.map(fav => {
+        grid.innerHTML = filtered.map(fav => {
             return `
                 <div class="favorite-card card" 
                      style="display: flex; flex-direction: column; justify-content: space-between; padding: var(--spacing-md); cursor: pointer; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; position: relative; border-radius: 12px; overflow: hidden; border: 1.5px solid var(--border-color); background: var(--bg-card);"

@@ -316,8 +316,62 @@
     return { feeds, rawObjects, lastBuffer: r.data.lastBuffer || "", hasMore };
   }
 
+  function __wx_esc_html(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function __wx_fmt_dur(ms) {
+    var sec = Math.floor(Number(ms || 0) / 1000);
+    if (!sec || sec <= 0) return "";
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return m + ":" + String(s).padStart(2, "0");
+  }
+
+  function __wx_build_queue_item(feed, quality) {
+    var specs = Array.isArray(feed.spec) ? feed.spec : [];
+    var h265 = "";
+    var h264 = "";
+    if (feed.url && specs.length) {
+      var pick = function (cf) {
+        var cands = specs.filter((s) => s && s.fileFormat && (cf == null || s.codingFormat === cf));
+        if (!cands.length) return "";
+        cands.sort((a, b) => ((b.levelOrder || 0) - (a.levelOrder || 0)) || ((b.videoBitrate || b.bitrate || 0) - (a.videoBitrate || a.bitrate || 0)));
+        var sep = feed.url.indexOf("?") >= 0 ? "&" : "?";
+        return feed.url + sep + "X-snsvideoflag=" + cands[0].fileFormat;
+      };
+      h265 = pick(2) || pick(null) || feed.url;
+      h264 = pick(1) || pick(null) || feed.url;
+    }
+    var contact = feed.contact || {};
+    var w = feed.width || (specs[0] && specs[0].width) || 0;
+    var h = feed.height || (specs[0] && specs[0].height) || 0;
+    var isPic = feed.type === "picture";
+    var files = isPic && Array.isArray(feed.files)
+      ? feed.files.map((f) => (typeof f === "string" ? f : (f && f.url ? (f.url + (f.urlToken || "")) : ""))).filter(Boolean)
+      : undefined;
+    return {
+      work_id: String(feed.id || ""),
+      url: feed.url || "",
+      video_url: feed.url || "",
+      video_url_h264: h264 || feed.url || "",
+      video_url_h265: h265 || feed.url || "",
+      description: feed.title || feed.description || "",
+      createtime: String(feed.createtime || 0),
+      key: String(feed.key || ""),
+      author: contact.nickname || contact.id || "",
+      type: isPic ? "picture" : "",
+      files: files,
+      bgm_url: (feed.bgm && feed.bgm.url) || "",
+      cover_url: feed.cover_url || "",
+      duration: Number(feed.duration || 0),
+      resolution: w > 0 && h > 0 ? (w + "x" + h) : "",
+      quality: quality || "default",
+    };
+  }
+
   /**
-   * 打开批量下载弹窗（立即弹出，默认从页面缓存加载，支持下拉加载更多）
+   * 打开批量下载弹窗（支持封面预览、精确已下载标注、画质选择、链接导出与入后台并发队列）
    */
   function __wx_open_batch_panel() {
     if (!WXU.API.finderUserPage) {
@@ -333,36 +387,55 @@
 
     let allFeeds = [];
     let selectedSet = new Set();
+    let downloadedIdSet = new Set();
+    let activeFilter = "all";
     let nextMarker = pageLastBuffer;
     let hasMore = true;
     let isLoadingMore = false;
     let isCancelled = false;
-    let isDownloading = false;
 
-    // 立即创建弹窗
     const $overlay = document.createElement("div");
     $overlay.style.cssText =
-      "position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;";
+      "position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;background:rgba(0,0,0,0.62);display:flex;align-items:center;justify-content:center;";
 
     $overlay.innerHTML = `
-      <div style="background:var(--popup-bg-color, #fff);border-radius:12px;width:440px;max-width:90vw;max-height:80vh;display:flex;flex-direction:column;box-shadow:0 8px 32px rgba(0,0,0,0.3);overflow:hidden;">
-        <div style="padding:14px 20px;border-bottom:1px solid rgba(0,0,0,0.1);display:flex;justify-content:space-between;align-items:center;">
-          <div style="font-size:15px;font-weight:600;">批量下载</div>
-          <div style="font-size:13px;color:#888;" id="wx-dl-count">加载中...</div>
+      <div style="background:var(--popup-bg-color, #fff);color:var(--weui-FG-0,#1d1d1f);border-radius:14px;width:540px;max-width:92vw;max-height:84vh;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,0.35);overflow:hidden;">
+        <div style="padding:14px 18px;border-bottom:1px solid rgba(0,0,0,0.08);display:flex;justify-content:space-between;align-items:center;">
+          <div style="font-size:15px;font-weight:600;">批量下载 · 后端并发队列</div>
+          <div style="font-size:12px;color:#888;" id="wx-dl-count">加载中...</div>
         </div>
-        <div style="padding:6px 16px;display:flex;gap:6px;border-bottom:1px solid rgba(0,0,0,0.06);flex-wrap:wrap;">
-          <button id="wx-dl-selall" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">全选</button>
-          <button id="wx-dl-selnone" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">全不选</button>
-          <button id="wx-dl-selinv" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">反选</button>
+        <div style="padding:8px 16px;display:flex;gap:6px;border-bottom:1px solid rgba(0,0,0,0.06);flex-wrap:wrap;align-items:center;justify-content:space-between;">
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+            <button id="wx-dl-selall" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">全选</button>
+            <button id="wx-dl-selnew" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">仅选未下载</button>
+            <button id="wx-dl-selnone" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">全不选</button>
+            <button id="wx-dl-selinv" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">反选</button>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <select id="wx-dl-type" style="font-size:12px;padding:3px 6px;border-radius:6px;border:1px solid rgba(0,0,0,0.15);">
+              <option value="all">全部类型</option>
+              <option value="media">视频</option>
+              <option value="picture">图文</option>
+            </select>
+            <select id="wx-dl-quality" style="font-size:12px;padding:3px 6px;border-radius:6px;border:1px solid rgba(0,0,0,0.15);">
+              <option value="default">默认画质</option>
+              <option value="raw">原始原画</option>
+              <option value="h265">H265</option>
+              <option value="h264">H264</option>
+            </select>
+          </div>
         </div>
-        <div id="wx-dl-list" style="flex:1;overflow-y:auto;min-height:180px;max-height:50vh;">
+        <div id="wx-dl-list" style="flex:1;overflow-y:auto;min-height:200px;max-height:52vh;">
           <div style="text-align:center;padding:30px;color:#888;font-size:13px;">正在加载作品列表...</div>
         </div>
-        <div style="padding:10px 16px;border-top:1px solid rgba(0,0,0,0.1);display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-          <button id="wx-dl-all" class="button weui-btn weui-btn_primary weui-btn_mini" style="font-size:12px;">下载作者所有作品</button>
+        <div style="padding:10px 16px;border-top:1px solid rgba(0,0,0,0.08);display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;align-items:center;">
           <div style="display:flex;gap:6px;">
-            <button id="wx-dl-cancel" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:13px;">取消</button>
-            <button id="wx-dl-confirm" class="button weui-btn weui-btn_primary weui-btn_mini" style="font-size:13px;" disabled>下载已选</button>
+            <button id="wx-dl-all" class="button weui-btn weui-btn_primary weui-btn_mini" style="font-size:12px;">全部加入队列</button>
+            <button id="wx-dl-export" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:12px;">复制直链</button>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button id="wx-dl-cancel" class="button weui-btn weui-btn_default weui-btn_mini" style="font-size:13px;">关闭</button>
+            <button id="wx-dl-confirm" class="button weui-btn weui-btn_primary weui-btn_mini" style="font-size:13px;" disabled>加入队列</button>
           </div>
         </div>
       </div>
@@ -373,40 +446,96 @@
     const $list = $overlay.querySelector("#wx-dl-list");
     const $count = $overlay.querySelector("#wx-dl-count");
     const $confirmBtn = $overlay.querySelector("#wx-dl-confirm");
+    const $qualitySel = $overlay.querySelector("#wx-dl-quality");
+    const $typeSel = $overlay.querySelector("#wx-dl-type");
     const $loadMoreBtn = document.createElement("div");
+
+    function getVisibleIndices() {
+      const out = [];
+      allFeeds.forEach((f, i) => {
+        if (activeFilter === "all" || f.type === activeFilter) out.push(i);
+      });
+      return out;
+    }
 
     function updateCount() {
       $count.textContent = `已选 ${selectedSet.size}/${allFeeds.length}`;
-      $confirmBtn.textContent = `下载已选 (${selectedSet.size})`;
+      $confirmBtn.textContent = `加入队列 (${selectedSet.size})`;
       $confirmBtn.disabled = selectedSet.size === 0;
     }
 
     function renderItem(feed, idx) {
       const title = feed.title || feed.description || "无标题";
-      const safeTitle = title.length > 50 ? title.slice(0, 50) + "…" : title;
+      const safeTitle = __wx_esc_html(title.length > 46 ? title.slice(0, 46) + "…" : title);
       const checked = selectedSet.has(idx) ? "checked" : "";
-      return `<div style="display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid rgba(0,0,0,0.04);cursor:pointer;" data-idx="${idx}">
-        <input type="checkbox" ${checked} style="width:17px;height:17px;cursor:pointer;flex-shrink:0;">
-        <span style="flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${safeTitle}">${safeTitle}</span>
+      const isDone = downloadedIdSet.has(String(feed.id || ""));
+      const dur = __wx_fmt_dur(feed.duration);
+      const kindBadge = feed.type === "picture"
+        ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(49,130,206,0.14);color:#3182ce;">图文</span>'
+        : '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(7,193,96,0.12);color:#07C160;">视频</span>';
+      const doneBadge = isDone
+        ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(7,193,96,0.18);color:#07C160;font-weight:600;">已下载</span>'
+        : "";
+      const thumb = feed.cover_url
+        ? `<img src="${__wx_esc_html(feed.cover_url)}" style="width:44px;height:30px;object-fit:cover;border-radius:4px;flex-shrink:0;background:#eee;">`
+        : "";
+      return `<div style="display:flex;align-items:center;gap:8px;padding:7px 14px;border-bottom:1px solid rgba(0,0,0,0.05);cursor:pointer;" data-idx="${idx}">
+        <input type="checkbox" ${checked} style="width:16px;height:16px;cursor:pointer;flex-shrink:0;">
+        ${thumb}
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${__wx_esc_html(title)}">${safeTitle}</div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:2px;font-size:11px;color:#888;">
+            ${kindBadge}
+            ${dur ? `<span>⏱ ${dur}</span>` : ""}
+            ${doneBadge}
+          </div>
+        </div>
       </div>`;
+    }
+
+    function rerenderList() {
+      $list.innerHTML = "";
+      const indices = getVisibleIndices();
+      if (indices.length === 0 && !hasMore) {
+        $list.innerHTML = '<div style="text-align:center;padding:30px;color:#888;font-size:13px;">没有符合条件的作品</div>';
+        return;
+      }
+      indices.forEach((idx) => {
+        const div = document.createElement("div");
+        div.innerHTML = renderItem(allFeeds[idx], idx);
+        $list.appendChild(div.firstChild);
+      });
+      $loadMoreBtn.innerHTML = hasMore
+        ? '<div style="text-align:center;padding:12px;cursor:pointer;color:var(--weui-LINK,#576b95);font-size:13px;font-weight:500;">⬇ 加载更多作品...</div>'
+        : '<div style="text-align:center;padding:12px;color:#888;font-size:13px;">没有更多了</div>';
+      $list.appendChild($loadMoreBtn);
     }
 
     function appendFeeds(feeds, startIdx) {
       if ($loadMoreBtn.parentNode) __wx_remove_node($loadMoreBtn);
       feeds.forEach((feed, i) => {
+        if (activeFilter !== "all" && feed.type !== activeFilter) return;
         const idx = startIdx + i;
         const div = document.createElement("div");
         div.innerHTML = renderItem(feed, idx);
         $list.appendChild(div.firstChild);
       });
-      if (hasMore) {
-        $loadMoreBtn.innerHTML = `<div style="text-align:center;padding:12px;cursor:pointer;color:var(--weui-LINK,#576b95);font-size:13px;font-weight:500;">⬇ 加载更多作品...</div>`;
-        $list.appendChild($loadMoreBtn);
-      } else {
-        $loadMoreBtn.innerHTML = `<div style="text-align:center;padding:12px;color:#888;font-size:13px;">没有更多了</div>`;
-        $list.appendChild($loadMoreBtn);
-      }
+      $loadMoreBtn.innerHTML = hasMore
+        ? '<div style="text-align:center;padding:12px;cursor:pointer;color:var(--weui-LINK,#576b95);font-size:13px;font-weight:500;">⬇ 加载更多作品...</div>'
+        : '<div style="text-align:center;padding:12px;color:#888;font-size:13px;">没有更多了</div>';
+      $list.appendChild($loadMoreBtn);
     }
+
+    // 拉取已下载 ID 用于去重标注
+    WXU.request({ method: "GET", url: "/__wx_channels_api/downloaded-ids" })
+      .then((res) => {
+        const data = res && res[1];
+        if (data && Array.isArray(data.ids)) {
+          downloadedIdSet = new Set(data.ids.map(String));
+          if (allFeeds.length > 0) rerenderList();
+        }
+      })
+      .catch(() => {});
 
     // 加载更多
     async function loadMore() {
@@ -418,7 +547,11 @@
         if (!page || isCancelled) return;
         const startIdx = allFeeds.length;
         allFeeds.push(...page.feeds);
-        page.feeds.forEach((_, i) => selectedSet.add(startIdx + i));
+        page.feeds.forEach((f, i) => {
+          if (!downloadedIdSet.has(String(f.id || ""))) {
+            selectedSet.add(startIdx + i);
+          }
+        });
         nextMarker = page.lastBuffer;
         hasMore = page.hasMore;
         appendFeeds(page.feeds, startIdx);
@@ -431,8 +564,11 @@
     }
 
     $loadMoreBtn.addEventListener("click", loadMore);
-    
-    // 监听列表滚动实现下拉加载更多
+    $typeSel.onchange = () => {
+      activeFilter = $typeSel.value || "all";
+      rerenderList();
+    };
+
     $list.addEventListener("scroll", () => {
       if ($list.scrollHeight - $list.scrollTop - $list.clientHeight < 40) {
         loadMore();
@@ -444,7 +580,6 @@
       __wx_remove_node($overlay);
     }
 
-    // 事件代理：点击行 toggle 选中
     $list.addEventListener("click", (e) => {
       if ($loadMoreBtn.contains(e.target)) return;
       const row = e.target.closest("[data-idx]");
@@ -466,10 +601,23 @@
       updateCount();
     });
 
-    // 全选/全不选/反选
     $overlay.querySelector("#wx-dl-selall").onclick = () => {
-      allFeeds.forEach((_, i) => selectedSet.add(i));
+      getVisibleIndices().forEach((i) => selectedSet.add(i));
       $list.querySelectorAll("[data-idx] input[type=checkbox]").forEach((cb) => (cb.checked = true));
+      updateCount();
+    };
+    $overlay.querySelector("#wx-dl-selnew").onclick = () => {
+      selectedSet.clear();
+      getVisibleIndices().forEach((i) => {
+        if (!downloadedIdSet.has(String(allFeeds[i].id || ""))) {
+          selectedSet.add(i);
+        }
+      });
+      $list.querySelectorAll("[data-idx]").forEach((row) => {
+        const idx = parseInt(row.dataset.idx, 10);
+        const cb = row.querySelector("input[type=checkbox]");
+        if (cb) cb.checked = selectedSet.has(idx);
+      });
       updateCount();
     };
     $overlay.querySelector("#wx-dl-selnone").onclick = () => {
@@ -478,84 +626,102 @@
       updateCount();
     };
     $overlay.querySelector("#wx-dl-selinv").onclick = () => {
-      allFeeds.forEach((_, i) => {
+      getVisibleIndices().forEach((i) => {
         if (selectedSet.has(i)) selectedSet.delete(i);
         else selectedSet.add(i);
       });
-      $list.querySelectorAll("[data-idx] input[type=checkbox]").forEach((cb, i) => {
-        cb.checked = selectedSet.has(i);
+      $list.querySelectorAll("[data-idx]").forEach((row) => {
+        const idx = parseInt(row.dataset.idx, 10);
+        const cb = row.querySelector("input[type=checkbox]");
+        if (cb) cb.checked = selectedSet.has(idx);
       });
       updateCount();
     };
 
-    // 取消
+    $overlay.querySelector("#wx-dl-export").onclick = async () => {
+      const target = allFeeds.filter((_, i) => selectedSet.has(i));
+      const list = target.length ? target : allFeeds;
+      const lines = list.map((f) => f.url || "").filter(Boolean).join("\n");
+      if (!lines) {
+        WXU.toast("暂无可复制的视频链接");
+        return;
+      }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(lines);
+        }
+        WXU.toast(`已复制 ${list.length} 条作品直链`);
+      } catch (_) {
+        WXU.toast("复制失败，请检查剪贴板权限");
+      }
+    };
+
     $overlay.querySelector("#wx-dl-cancel").onclick = close;
 
-    // 带悬浮进度卡提示的批量下载
+    // 提交到后端持久化并发队列（含完整元数据与去重）
     async function doBatchDownload(feeds) {
-      isDownloading = true;
+      const quality = ($qualitySel && $qualitySel.value) || "default";
       close();
-      const total = feeds.length;
-      showProgressCard("批量下载中", `准备下载，共 ${total} 个视频...`);
+      const queueItems = feeds.map((f) => __wx_build_queue_item(f, quality));
+      showProgressCard("提交下载队列", `正在加入 ${queueItems.length} 个作品到后台队列...`);
+      try {
+        var [qErr, qRes] = await WXU.request({
+          method: "POST",
+          url: "/__wx_channels_api/queue-enqueue",
+          body: { items: queueItems, force: false },
+        });
+        if (!qErr && qRes) {
+          hideProgressCard(
+            "已加入后台下载队列",
+            `新增 ${qRes.added || 0} 个任务（跳过重复 ${qRes.dedup_skipped || 0} 个），可在主界面「采集与队列」查看实时进度`,
+          );
+          return;
+        }
+      } catch (_) {}
+
+      // 兜底：逐条调用同步下载接口
       let completed = 0;
       let failed = 0;
-      for (let i = 0; i < feeds.length; i++) {
-        const feed = feeds[i];
-        const rawTitle = feed.title || feed.description || "视频";
-        const displayTitle = rawTitle.length > 15 ? rawTitle.slice(0, 15) + "…" : rawTitle;
-        
-        showProgressCard(
-          "批量下载中", 
-          `[${i + 1}/${total}] 正在下载: ${displayTitle}<br>已完成 ${completed} (失败 ${failed})`
-        );
-        
+      for (let i = 0; i < queueItems.length; i++) {
+        const it = queueItems[i];
+        showProgressCard("批量下载中", `[${i + 1}/${queueItems.length}] ${__wx_esc_html((it.description || "作品").slice(0, 18))}`);
         try {
-          var [err, res] = await WXU.request({
+          var [err] = await WXU.request({
             method: "POST",
             url: "/__wx_channels_api/download",
-            body: {
-              url: feed.url,
-              description: feed.title || "",
-              createtime: String(feed.createtime || 0),
-              key: String(feed.key || ""),
-            },
+            body: it,
           });
-          if (err) {
-            failed++;
-          } else {
-            completed++;
-          }
-        } catch (e) {
+          if (err) failed++;
+          else completed++;
+        } catch (_) {
           failed++;
         }
       }
       hideProgressCard("批量下载完成", `成功 ${completed}，失败 ${failed}`);
-      isDownloading = false;
     }
 
-    // 下载已选
     $overlay.querySelector("#wx-dl-confirm").onclick = async () => {
       const selected = allFeeds.filter((_, i) => selectedSet.has(i));
       if (selected.length === 0) {
-        WXU.toast("未选择任何视频");
+        WXU.toast("未选择任何作品");
         return;
       }
       await doBatchDownload(selected);
     };
 
-    // 下载作者所有作品
     $overlay.querySelector("#wx-dl-all").onclick = async () => {
       const $allBtn = $overlay.querySelector("#wx-dl-all");
       $allBtn.disabled = true;
       $allBtn.textContent = "正在加载所有作品...";
 
-      // 先加载剩余所有页
       while (hasMore && !isCancelled) {
         const page = await __wx_load_one_page(username, nextMarker);
         if (!page || isCancelled) break;
         const startIdx = allFeeds.length;
         allFeeds.push(...page.feeds);
-        page.feeds.forEach((_, i) => selectedSet.add(startIdx + i));
+        page.feeds.forEach((f, i) => {
+          if (!downloadedIdSet.has(String(f.id || ""))) selectedSet.add(startIdx + i);
+        });
         appendFeeds(page.feeds, startIdx);
         nextMarker = page.lastBuffer;
         hasMore = page.hasMore;
@@ -564,18 +730,19 @@
 
       if (isCancelled) return;
       if (allFeeds.length === 0) {
-        WXU.toast("没有找到可下载的视频");
+        WXU.toast("没有找到可下载的作品");
         return;
       }
       await doBatchDownload(allFeeds);
     };
 
-    // 初始化加载第一页，优先从缓存获取
     (() => {
       if (cachedFeeds.length > 0) {
         $list.innerHTML = "";
         allFeeds.push(...cachedFeeds);
-        cachedFeeds.forEach((_, i) => selectedSet.add(i)); // 默认全选
+        cachedFeeds.forEach((f, i) => {
+          if (!downloadedIdSet.has(String(f.id || ""))) selectedSet.add(i);
+        });
         appendFeeds(cachedFeeds, 0);
         updateCount();
       } else {
@@ -590,14 +757,16 @@
             }
             $list.innerHTML = "";
             allFeeds.push(...page.feeds);
-            page.feeds.forEach((_, i) => selectedSet.add(i));
+            page.feeds.forEach((f, i) => {
+              if (!downloadedIdSet.has(String(f.id || ""))) selectedSet.add(i);
+            });
             nextMarker = page.lastBuffer;
             hasMore = page.hasMore;
             appendFeeds(page.feeds, 0);
             updateCount();
 
             if (allFeeds.length === 0) {
-              $list.innerHTML = '<div style="text-align:center;padding:30px;color:#888;font-size:13px;">没有找到视频作品</div>';
+              $list.innerHTML = '<div style="text-align:center;padding:30px;color:#888;font-size:13px;">没有找到作品</div>';
             }
           } catch (ex) {
             if (!isCancelled) {
@@ -651,7 +820,7 @@
       if (cachedRawObjects.length > 0) {
         var rawVideoObjects = cachedRawObjects.filter((obj) => {
           if (!obj.objectDesc) return false;
-          return obj.objectDesc.mediaType === 4;
+          return obj.objectDesc.mediaType === 4 || obj.objectDesc.mediaType === 2;
         });
         if (rawVideoObjects.length > 0) {
           await WXU.request({
@@ -661,7 +830,7 @@
           });
         }
         totalSynced += rawVideoObjects.length;
-        showProgressCard("同步作者作品中", `已同步页面已加载的 ${totalSynced} 个视频作品...`);
+        showProgressCard("同步作者作品中", `已同步页面已加载的 ${totalSynced} 个作品...`);
       }
 
       // 2. 然后继续加载剩余页
@@ -686,7 +855,7 @@
         if (page.feeds.length > 0) {
           var rawVideoObjects = page.rawObjects.filter((obj) => {
             if (!obj.objectDesc) return false;
-            return obj.objectDesc.mediaType === 4;
+            return obj.objectDesc.mediaType === 4 || obj.objectDesc.mediaType === 2;
           });
           if (rawVideoObjects.length > 0) {
             await WXU.request({

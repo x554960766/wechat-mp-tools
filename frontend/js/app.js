@@ -406,9 +406,6 @@ const App = {
                 }
             }
 
-            // 先关闭加载弹窗
-            Modal.close();
-
             // 若没有更新，展示“已是最新版本”
             if (!data.has_update) {
                 Modal.open({
@@ -475,7 +472,6 @@ const App = {
 
         } catch (err) {
             console.error('Update check failed:', err);
-            Modal.close();
             Modal.open({
                 title: '❌ 检查更新失败',
                 content: `

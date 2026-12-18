@@ -17,7 +17,7 @@ from pathlib import Path
 from backend.runtime import app_dir
 
 # ── 版本号 ────────────────────────────────────────────────
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 
 # ── 路径配置 ──────────────────────────────────────────────
 SCRIPT_DIR = app_dir()
@@ -51,6 +51,11 @@ DEFAULT_SETTINGS = {
     "media_bili_poster": False,
     "save_xhs_html": False,
     "save_douyin_bgm": True,
+    "channels_filename_template": "",
+    "channels_download_concurrency": 2,
+    "channels_download_retries": 3,
+    "channels_browse_capture": True,
+    "channels_browse_max_items": 500,
     "download_dir": str(OUTPUT_DIR),
     "page_size": 10,
     "max_articles": 50,
@@ -66,6 +71,8 @@ DEFAULT_SETTINGS = {
     "rss_start_minute": 0,
     "rss_end_hour": 24,
     "rss_end_minute": 0,
+    "rss_interval_schedules_enabled": False,
+    "rss_interval_schedules": [],
     "rss_upload_enabled": False,
     "rss_upload_url": "",
     # RSS 输出：单次条数上限（0 = 不限制，保持桌面版原有行为）、缓存秒数、
@@ -417,8 +424,9 @@ def normalize_wechat_url(url: str) -> str:
 
     import html
     from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+    from backend.wechat_url import normalize_wechat_short_url
 
-    url = html.unescape(url).strip()
+    url = normalize_wechat_short_url(html.unescape(url).strip())
     if url.startswith("//"):
         url = "https:" + url
     elif not url.startswith("http://") and not url.startswith("https://"):

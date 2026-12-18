@@ -429,6 +429,16 @@ body {
     to { opacity: 1; transform: scale(1); }
 }
 
+@keyframes modalOverlayIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes modalScaleIn {
+    from { opacity: 0; transform: translateY(6px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 /* ── 页面标题 ──────────────────────────────────────────── */
 .page-header {
     margin-bottom: var(--spacing-xl);
@@ -967,6 +977,10 @@ body {
     cursor: pointer;
 }
 
+.article-list.no-anim .article-item {
+    animation: none;
+}
+
 .article-item:hover {
     background: var(--bg-glass-hover);
     border-color: var(--border-hover);
@@ -1391,7 +1405,13 @@ body {
 
 .modal-overlay.active {
     display: flex;
-    animation: fadeIn 0.15s ease;
+    animation: modalOverlayIn 0.2s ease;
+}
+
+.modal-overlay.closing {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease;
 }
 
 .modal-dialog {
@@ -1405,8 +1425,48 @@ body {
     overflow-y: auto;
     box-shadow: var(--shadow-lg);
     transform: translateZ(0);
-    will-change: transform;
-    animation: scaleIn 0.2s ease;
+    will-change: transform, opacity;
+    animation: modalScaleIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.modal-overlay.closing .modal-dialog {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+    transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+/* ── 柔和折叠面板 (CSS Grid 0fr <-> 1fr) ───────────────── */
+.collapsible-panel {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: grid-template-rows 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 0.2s ease,
+                margin 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+                visibility 0s linear 0.26s;
+}
+
+.collapsible-panel > .collapsible-inner {
+    overflow: hidden;
+    min-height: 0;
+}
+
+.collapsible-panel.is-open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: grid-template-rows 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 0.22s ease 0.03s,
+                margin 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+                visibility 0s linear 0s;
+}
+
+.collapsible-panel.no-transition,
+.collapsible-panel.no-transition * {
+    transition: none !important;
 }
 
 .modal-header {

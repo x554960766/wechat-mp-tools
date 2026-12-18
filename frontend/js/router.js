@@ -20,6 +20,7 @@ const Router = {
             'channels_accounts': typeof ChannelsAccountsPage !== 'undefined' ? ChannelsAccountsPage : null,
             'channels_history': typeof ChannelsHistoryPage !== 'undefined' ? ChannelsHistoryPage : null,
             'channels_user': typeof ChannelsUserPage !== 'undefined' ? ChannelsUserPage : null,
+            'channels_hub': typeof ChannelsHubPage !== 'undefined' ? ChannelsHubPage : null,
             'proxy': ProxyPage,
             'settings': SettingsPage,
             'transcode': typeof TranscodePage !== 'undefined' ? TranscodePage : null,

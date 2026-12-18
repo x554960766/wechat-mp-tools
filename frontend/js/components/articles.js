@@ -260,6 +260,19 @@ const ArticlesPage = {
                 this.currentName
             );
             const batch = data.articles || [];
+            if (batch.length === 0 && (data.error || data.throttled || data.need_verify)) {
+                if (refresh) this._forceRefresh = false;
+                const err = new Error(
+                    data.error || (data.need_verify ? '触发腾讯安全验证（防水墙）' : '上游临时限流，请稍后重试')
+                );
+                err.throttled = !!data.throttled;
+                err.cooldownLeft = Number(data.cooldown_left || 0);
+                err.needVerify = !!data.need_verify;
+                throw err;
+            }
+            if (data.cache && data.cache.stale) {
+                Toast.warning(data.error || '上游暂不可用，当前显示本地缓存');
+            }
 
             this.buffer.push(...batch);
             this.bufferCanContinue = !!data.can_msg_continue;
@@ -370,10 +383,10 @@ const ArticlesPage = {
             this.updatePagination();
             this.updateSelectedCount();
         } catch (err) {
-            const isWaterwall = err.message && (err.message.includes('防水墙') || err.message.includes('安全验证') || err.message.includes('tcaptcha') || err.message.includes('人机验证'));
-            const isAuthError = !isWaterwall && err.message && (err.message.includes('失效') || err.message.includes('未找到有效凭证') || err.message.includes('ret=-3') || err.message.includes('401') || err.message.includes('过期') || err.message.includes('会话'));
-            const accountName = this.currentAccount ? (this.currentAccount.nickname || '') : '';
-            
+            const isWaterwall = err.needVerify || (err.message && (err.message.includes('防水墙') || err.message.includes('安全验证') || err.message.includes('tcaptcha') || err.message.includes('人机验证')));
+            const isAuthError = !isWaterwall && !err.throttled && err.message && (err.message.includes('失效') || err.message.includes('未找到有效凭证') || err.message.includes('ret=-3') || err.message.includes('401') || err.message.includes('过期') || err.message.includes('会话'));
+            const accountName = this.currentName || '';
+
             if (isWaterwall) {
                 container.innerHTML = `
                     <div class="empty-state" style="padding: 40px 20px;">
@@ -387,6 +400,19 @@ const ArticlesPage = {
                         <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
                             <button class="btn btn-primary" onclick="WaterWall.triggerCaptcha({ onSuccess: () => ArticlesPage.loadArticles() })">🧩 立即网页滑动验证</button>
                             <button class="btn btn-secondary" onclick="fetch('/api/waterwall/clear', {method:'POST'}).then(() => ArticlesPage.loadArticles())">✅ 已在App处理并重试</button>
+                        </div>
+                    </div>
+                `;
+            } else if (err.throttled) {
+                container.innerHTML = `
+                    <div class="empty-state" style="padding: 40px 20px;">
+                        <div style="font-size: 2.5rem; margin-bottom: 12px;">⏳</div>
+                        <h3 class="empty-state-title" style="margin-bottom: 8px;">上游临时限流 (-2014)</h3>
+                        <p class="empty-state-desc" style="max-width: 540px; margin: 0 auto 20px; line-height: 1.6; color: var(--text-secondary, #666);">
+                            ${err.message || '请求频率过高，请稍后重试'}
+                        </p>
+                        <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+                            <button class="btn btn-primary" onclick="ArticlesPage.loadArticles()">🔄 重新加载</button>
                         </div>
                     </div>
                 `;
@@ -434,7 +460,7 @@ const ArticlesPage = {
         if (mode === 'single') {
             this.selectedArticles.clear();
         }
-        this.renderArticles();
+        this.renderArticles(false);
         this.updateModeUI();
         this.updateSelectedCount();
     },
@@ -456,8 +482,11 @@ const ArticlesPage = {
         }
     },
 
-    renderArticles() {
+    renderArticles(animate = true) {
         const container = document.getElementById('articles-list');
+        if (container) {
+            container.classList.toggle('no-anim', !animate);
+        }
 
         if (this.articles.length === 0) {
             container.innerHTML = `
@@ -586,14 +615,14 @@ const ArticlesPage = {
         this.loadedArticlesMap.forEach((article, globalIdx) => {
             this.selectedArticles.add(globalIdx);
         });
-        this.renderArticles();
+        this.renderArticles(false);
         this.updateSelectedCount();
         Toast.success(`已选中所有已加载的 ${this.selectedArticles.size} 篇文章`);
     },
 
     clearSelection() {
         this.selectedArticles.clear();
-        this.renderArticles();
+        this.renderArticles(false);
         this.updateSelectedCount();
         Toast.info('已取消选择');
     },

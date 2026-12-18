@@ -3,6 +3,10 @@
 微信视频号视频在线解析与下载模块
 """
 
+import csv
+import hashlib
+import io
+import json
 import os
 import plistlib
 import re
@@ -25,8 +29,18 @@ import urllib3
 from pathlib import Path
 from flask import Blueprint, Response, jsonify, request
 
-from backend.media_output import (write_caption, allocate_media_path, named_media_stem,
-                                  media_item_lock, media_folders_enabled, finish_media, known_media_paths)
+from backend.media_output import (
+    write_caption,
+    allocate_media_path,
+    named_media_stem,
+    media_item_lock,
+    media_folders_enabled,
+    finish_media,
+    known_media_paths,
+    publication_datetime,
+    clean_component,
+    caption_keywords,
+)
 from backend.config import DATA_DIR, OUTPUT_DIR, get_settings, load_json, save_json
 from backend.runtime import launch_chromium
 
@@ -34,8 +48,15 @@ channels_bp = Blueprint("channels", __name__, url_prefix="/api/channels")
 CHANNELS_HISTORY_FILE = DATA_DIR / "channels_history.json"
 CHANNELS_FAVORITES_FILE = DATA_DIR / "channels_favorites.json"
 CHANNELS_FEEDS_FILE = DATA_DIR / "channels_parsed_feeds.json"
+CHANNELS_BROWSE_FILE = DATA_DIR / "channels_browse_history.json"
+CHANNELS_COLLECTIONS_FILE = DATA_DIR / "channels_collections.json"
+CHANNELS_HEARTBEAT_FILE = DATA_DIR / "channels_heartbeat.json"
+CHANNELS_QUEUE_FILE = DATA_DIR / "channels_queue.json"
 FEEDS_LOCK = threading.RLock()
 _HISTORY_LOCK = threading.RLock()
+_BROWSE_LOCK = threading.RLock()
+_COLLECTIONS_LOCK = threading.RLock()
+_HEARTBEAT_LOCK = threading.RLock()
 
 
 class ISAAC64:
@@ -154,7 +175,19 @@ def decrypt_channels_data(data: bytearray, key: int, enc_len: int = 131072):
 
 
 
-def add_channels_history_item(title: str, item_type: str, file_path: str, size_bytes: int):
+def add_channels_history_item(
+    title: str,
+    item_type: str,
+    file_path: str,
+    size_bytes: int,
+    *,
+    work_id: str = "",
+    author: str = "",
+    cover_url: str = "",
+    duration: int = 0,
+    resolution: str = "",
+    status: str = "success",
+):
     """保存下载记录到视频号历史记录文件"""
     from backend.config import load_json, save_json
     entry = {
@@ -162,12 +195,84 @@ def add_channels_history_item(title: str, item_type: str, file_path: str, size_b
         "type": item_type,
         "path": str(file_path),
         "size": f"{size_bytes / (1024 * 1024):.2f} MB" if size_bytes else "未知",
+        "size_bytes": int(size_bytes or 0),
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "status": status or "success",
     }
+    if work_id:
+        entry["work_id"] = str(work_id)
+    if author:
+        entry["author"] = str(author)
+    if cover_url:
+        entry["cover_url"] = str(cover_url)
+    if duration:
+        try:
+            entry["duration"] = int(duration)
+        except Exception:
+            pass
+    if resolution:
+        entry["resolution"] = str(resolution)
     with _HISTORY_LOCK:
         history = load_json(CHANNELS_HISTORY_FILE, [])
         history.insert(0, entry)
-        save_json(CHANNELS_HISTORY_FILE, history[:150])
+        save_json(CHANNELS_HISTORY_FILE, history[:2000])
+
+
+def render_channels_stem(
+    author: str,
+    createtime: str,
+    description: str,
+    *,
+    work_id: str = "",
+    resolution: str = "",
+    duration: int = 0,
+    template: str = "",
+) -> str:
+    """根据用户配置的命名模板渲染文件名 stem；模板为空时返回空串以走默认命名。"""
+    tmpl = str(template or "").strip()
+    if not tmpl:
+        return ""
+    dt = publication_datetime(createtime)
+    date_str = dt.strftime("%Y%m%d") if dt else "日期未知"
+    datetime_str = dt.strftime("%Y%m%d_%H%M%S") if dt else "时间未知"
+    author_str = clean_component(author or "未知博主", limit=48, fallback="未知博主")
+    title_str = caption_keywords(description or "")
+    vid_raw = re.sub(r"[^A-Za-z0-9_-]", "", str(work_id or ""))
+    vid_str = vid_raw[-12:] if vid_raw else ""
+    res_str = re.sub(r"[^0-9xX]", "", str(resolution or ""))
+    dur_val = 0
+    try:
+        dur_val = int(duration or 0)
+    except Exception:
+        dur_val = 0
+    if dur_val >= 1000 and dur_val > 36000:
+        dur_val = dur_val // 1000
+    if dur_val >= 60:
+        dur_str = f"{dur_val // 60}m{dur_val % 60:02d}s"
+    elif dur_val > 0:
+        dur_str = f"{dur_val}s"
+    else:
+        dur_str = ""
+
+    mapping = {
+        "date": date_str,
+        "datetime": datetime_str,
+        "author": author_str,
+        "title": title_str,
+        "video_id": vid_str,
+        "resolution": res_str,
+        "duration": dur_str,
+    }
+
+    def _sub(m):
+        return mapping.get(m.group(1), "")
+
+    rendered = re.sub(r"\{(date|datetime|author|title|video_id|resolution|duration)\}", _sub, tmpl)
+    rendered = re.sub(r"[_\-\s]{2,}", "_", rendered).strip(" _-.")
+    cleaned = clean_component(rendered, limit=120, fallback="") if rendered else ""
+    if not cleaned:
+        return named_media_stem(author, createtime, description)
+    return cleaned
 
 
 def sanitize_filename(desc: str, createtime: str, suffix: str = ".mp4", author: str = "未知博主") -> str:
@@ -277,13 +382,15 @@ def _close_session(sess):
         sess.close()
 
 
-def open_cdn_response(url: str, headers=None, stream: bool = True, timeout: int = 60):
+def open_cdn_response(url: str, headers=None, stream: bool = True, timeout: int = 60, extra_headers=None):
     """直连 CDN 发起 GET 请求；遇 IPv6 TLS 证书/握手异常时自动回退 IPv4 重试。"""
-    req_headers = headers or {
+    req_headers = dict(headers) if headers else {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept-Encoding": "identity",
         "Connection": "keep-alive",
     }
+    if isinstance(extra_headers, dict):
+        req_headers.update(extra_headers)
 
     def _do_get(ipv4_only: bool):
         sess = requests.Session()
@@ -654,34 +761,24 @@ def _extract_channels_share_url(raw_text: str) -> str:
     return raw_text
 
 
-@channels_bp.route("/fetch_video_profile", methods=["POST"])
-def fetch_video_profile():
-    """解析视频号分享链接，提取视频 CDN 地址和元数据（支持本地解析、私有Worker以及免翻墙智能穿透）"""
-    data = request.get_json() or {}
-    url = str(data.get("url") if data.get("url") is not None else "").strip()
-    if not url:
-        return jsonify({"error": "请输入有效的视频号链接"}), 400
-
+def _resolve_channels_share_profile(url: str) -> tuple[dict | None, str | None]:
+    """解析单条视频号分享链接，返回 (result_dict, error_message)。"""
     share_url = _extract_channels_share_url(url)
-
-    # 获取系统配置，检测是否配置了本地解析凭证或私有 Worker
     settings = get_settings()
     yuanbao_cookie = settings.get("yuanbao_cookie", "").strip()
     custom_worker = settings.get("custom_channels_worker", "").strip()
 
     local_err = None
-    # ================= 模式 1: 100% 软件内部本地解析（如用户配置了元宝 Cookie） =================
     if yuanbao_cookie:
         try:
             result = local_parse_with_yuanbao(share_url, yuanbao_cookie)
             save_parsed_video_to_db(result)
-            return jsonify(result)
+            return result, None
         except Exception as e:
             local_err = str(e)
-            # 本地解析失败时，可优雅回退到云端代理模式
             import traceback
-            from backend.config import DATA_DIR
-            log_file = DATA_DIR / "parse_debug.log"
+            from backend.config import DATA_DIR as _CFG_DATA_DIR
+            log_file = _CFG_DATA_DIR / "parse_debug.log"
             try:
                 with open(log_file, "a", encoding="utf-8") as f_log:
                     f_log.write(f"\n--- [{time.strftime('%Y-%m-%d %H:%M:%S')}] 本地元宝解析发生错误 ---\n")
@@ -692,13 +789,11 @@ def fetch_video_profile():
                 pass
             print(f"本地元宝解析失败，正在尝试云端方案... 错误: {str(e)}")
 
-    # ================= 模式 2: 云端代理解析模式 =================
     if custom_worker:
         target_api = f"{custom_worker.rstrip('/')}/api/fetch_video_profile"
     else:
         target_api = "https://sph.litao.workers.dev/api/fetch_video_profile"
 
-    # 尝试直接访问或使用用户配置代理
     from backend.config import get_proxies_dict, report_proxy_status
     proxies = get_proxies_dict()
     proxy_url = proxies.get("http") if proxies else None
@@ -709,56 +804,65 @@ def fetch_video_profile():
             json={"url": share_url},
             headers={"Content-Type": "application/json"},
             proxies=proxies,
-            timeout=8
+            timeout=8,
         )
         if resp.status_code == 200:
             if proxy_url:
                 report_proxy_status(proxy_url, success=True)
             result = resp.json()
             save_parsed_video_to_db(result)
-            return jsonify(result)
+            return result, None
     except Exception:
         if proxy_url:
             report_proxy_status(proxy_url, success=False)
 
-    # 兜底：自动使用免翻墙 CDN 穿透通道
     if not custom_worker:
-        import random
         from backend.config import get_random_subdomain
-        
         backup_hosts = [
             "worker-proxy.asia",
             "net-proxy.asia",
             "1235566.space",
             "worker-proxy.shop",
             "worker-proxys.cyou",
-            "worker-proxy.cyou"
+            "worker-proxy.cyou",
         ]
         random.shuffle(backup_hosts)
-
         for host in backup_hosts:
             actual_host = f"node-{get_random_subdomain()}.{host}"
             tunnel_proxy_url = f"https://{actual_host}:443"
             tunnel_proxies = {"http": tunnel_proxy_url, "https": tunnel_proxy_url}
-            
             try:
                 resp = requests.post(
                     target_api,
                     json={"url": share_url},
                     headers={"Content-Type": "application/json"},
                     proxies=tunnel_proxies,
-                    timeout=12
+                    timeout=12,
                 )
                 if resp.status_code == 200:
                     result = resp.json()
                     save_parsed_video_to_db(result)
-                    return jsonify(result)
+                    return result, None
             except Exception:
                 continue
 
     if local_err:
-        return jsonify({"error": f"解析失败：{local_err}。云端备用通道亦无法连通，请在设置中更新元宝 Cookie 凭证或检查网络代理设置"}), 502
-    return jsonify({"error": "解析服务暂时不可用（本地未配置元宝凭证且云端中继不可达），请在设置中配置腾讯元宝凭证或开启代理后重试"}), 502
+        return None, f"解析失败：{local_err}。云端备用通道亦无法连通，请在设置中更新元宝 Cookie 凭证或检查网络代理设置"
+    return None, "解析服务暂时不可用（本地未配置元宝凭证且云端中继不可达），请在设置中配置腾讯元宝凭证或开启代理后重试"
+
+
+@channels_bp.route("/fetch_video_profile", methods=["POST"])
+def fetch_video_profile():
+    """解析视频号分享链接，提取视频 CDN 地址和元数据（支持本地解析、私有Worker以及免翻墙智能穿透）"""
+    data = request.get_json() or {}
+    url = str(data.get("url") if data.get("url") is not None else "").strip()
+    if not url:
+        return jsonify({"error": "请输入有效的视频号链接"}), 400
+
+    result, err = _resolve_channels_share_profile(url)
+    if result is not None:
+        return jsonify(result)
+    return jsonify({"error": err}), 502
 
 
 def _format_size(b: float) -> str:
@@ -775,42 +879,133 @@ class _DownloadCancelled(Exception):
     pass
 
 
+class _DownloadPaused(Exception):
+    pass
+
+
+def _parse_content_range_total(header_val: str) -> int:
+    m = re.search(r"/(\d+)\s*$", str(header_val or "").strip())
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            return 0
+    return 0
+
+
+def _sleep_interruptible(seconds: float, cancel_event=None, pause_event=None):
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if cancel_event and cancel_event.is_set():
+            raise _DownloadCancelled()
+        if pause_event and pause_event.is_set():
+            raise _DownloadPaused()
+        time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+
+
 def _stream_to_file_atomic(
     url: str,
     dest_path: Path,
     decrypt_key=None,
     cancel_event=None,
     progress_cb=None,
+    pause_event=None,
+    max_retries=None,
+    allow_resume: bool = True,
 ):
-    """通过 .part 临时文件流式下载并在需要时解密前 128KB，结束后原子重命名。"""
+    """通过 .part 临时文件支持 HTTP Range 断点续传与指数退避重试，完成后解密前 128KB 并原子重命名。"""
     part_path = dest_path.with_name(dest_path.name + ".part")
-    sess = None
-    try:
-        sess, resp = open_cdn_response(url, stream=True, timeout=60)
-        total_size = int(resp.headers.get("content-length", 0) or 0)
-        total_str = _format_size(total_size) if total_size > 0 else ""
-        downloaded_bytes = 0
-        last_speed_time = time.time()
-        last_speed_bytes = 0
-        speed_str = ""
+    if max_retries is None:
+        try:
+            max_retries = max(0, int(get_settings().get("channels_download_retries", 3)))
+        except Exception:
+            max_retries = 3
 
-        with open(part_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=131072):
-                if cancel_event and cancel_event.is_set():
-                    raise _DownloadCancelled()
-                if not chunk:
-                    continue
-                f.write(chunk)
-                downloaded_bytes += len(chunk)
-                if progress_cb:
-                    now = time.time()
-                    if now - last_speed_time >= 0.5:
-                        spd = (downloaded_bytes - last_speed_bytes) / max(0.01, now - last_speed_time)
-                        speed_str = f"{_format_size(spd)}/s"
-                        last_speed_time = now
-                        last_speed_bytes = downloaded_bytes
-                    pct = min(99, max(0, int(downloaded_bytes / total_size * 100))) if total_size > 0 else 0
-                    progress_cb(pct, _format_size(downloaded_bytes), total_str, speed_str)
+    total_size = 0
+    downloaded_bytes = 0
+    last_err = None
+
+    try:
+        for attempt in range(max_retries + 1):
+            if cancel_event and cancel_event.is_set():
+                raise _DownloadCancelled()
+            if pause_event and pause_event.is_set():
+                raise _DownloadPaused()
+
+            sess = None
+            try:
+                existing_size = part_path.stat().st_size if (allow_resume and part_path.exists()) else 0
+                extra_headers = {"Range": f"bytes={existing_size}-"} if existing_size > 0 else None
+                sess, resp = open_cdn_response(url, stream=True, timeout=60, extra_headers=extra_headers)
+
+                if getattr(resp, "status_code", 200) == 206 and existing_size > 0:
+                    cr_total = _parse_content_range_total(resp.headers.get("content-range", ""))
+                    cl = int(resp.headers.get("content-length", 0) or 0)
+                    total_size = cr_total or (existing_size + cl if cl > 0 else 0)
+                    downloaded_bytes = existing_size
+                    file_mode = "ab"
+                else:
+                    cl = int(resp.headers.get("content-length", 0) or 0)
+                    total_size = cl
+                    downloaded_bytes = 0
+                    file_mode = "wb"
+
+                total_str = _format_size(total_size) if total_size > 0 else ""
+                last_speed_time = time.time()
+                last_speed_bytes = downloaded_bytes
+                speed_str = ""
+
+                with open(part_path, file_mode) as f:
+                    for chunk in resp.iter_content(chunk_size=131072):
+                        if cancel_event and cancel_event.is_set():
+                            raise _DownloadCancelled()
+                        if pause_event and pause_event.is_set():
+                            raise _DownloadPaused()
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        downloaded_bytes += len(chunk)
+                        if progress_cb:
+                            now = time.time()
+                            if now - last_speed_time >= 0.5:
+                                spd = (downloaded_bytes - last_speed_bytes) / max(0.01, now - last_speed_time)
+                                speed_str = f"{_format_size(spd)}/s"
+                                last_speed_time = now
+                                last_speed_bytes = downloaded_bytes
+                            pct = min(99, max(0, int(downloaded_bytes / total_size * 100))) if total_size > 0 else 0
+                            progress_cb(pct, _format_size(downloaded_bytes), total_str, speed_str)
+
+                if total_size > 0 and downloaded_bytes < total_size:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f"下载流提前结束 ({downloaded_bytes}/{total_size})"
+                    )
+                last_err = None
+                break
+            except (_DownloadCancelled, _DownloadPaused):
+                raise
+            except requests.exceptions.HTTPError as http_err:
+                status_code = getattr(getattr(http_err, "response", None), "status_code", None)
+                if status_code == 416 and part_path.exists():
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                last_err = http_err
+                if attempt >= max_retries:
+                    raise
+                backoff = min(15.0, (2 ** attempt) + random.uniform(0, 0.8))
+                _sleep_interruptible(backoff, cancel_event=cancel_event, pause_event=pause_event)
+            except (requests.RequestException, OSError, ValueError) as trans_err:
+                last_err = trans_err
+                if attempt >= max_retries:
+                    raise
+                backoff = min(15.0, (2 ** attempt) + random.uniform(0, 0.8))
+                _sleep_interruptible(backoff, cancel_event=cancel_event, pause_event=pause_event)
+            finally:
+                _close_session(sess)
+
+        if last_err is not None:
+            raise last_err
 
         if downloaded_bytes <= 0 or not part_path.exists() or part_path.stat().st_size <= 0:
             raise ValueError("未生成有效媒体文件")
@@ -828,6 +1023,9 @@ def _stream_to_file_atomic(
                 print(f"解密视频文件失败: {ed}")
 
         os.replace(part_path, dest_path)
+    except _DownloadPaused:
+        # 暂停时故意保留 .part 分片以便下次从断点续传
+        raise
     except Exception:
         if part_path.exists():
             try:
@@ -835,8 +1033,6 @@ def _stream_to_file_atomic(
             except OSError:
                 pass
         raise
-    finally:
-        _close_session(sess)
 
 
 def _download_channel_asset(
@@ -854,10 +1050,18 @@ def _download_channel_asset(
     author: str = "",
     work_id: str = "",
     use_folders=None,
+    force: bool = False,
+    pause_event=None,
+    cover_url: str = "",
+    duration: int = 0,
+    resolution: str = "",
+    filename_template=None,
 ):
     """统一执行视频/封面/音频(MP3)/图文打包(.zip)下载、统一命名与历史落盘。"""
     if cancel_event and cancel_event.is_set():
         raise _DownloadCancelled()
+    if pause_event and pause_event.is_set():
+        raise _DownloadPaused()
 
     kind = (item_kind or "").strip().lower()
     req_suffix = (suffix or "").strip().lower()
@@ -885,8 +1089,20 @@ def _download_channel_asset(
     with media_item_lock(channels_dir, "channels", identity):
         if cancel_event and cancel_event.is_set():
             raise _DownloadCancelled()
+        if pause_event and pause_event.is_set():
+            raise _DownloadPaused()
 
         channels_dir.mkdir(parents=True, exist_ok=True)
+        tmpl = filename_template if filename_template is not None else (get_settings().get("channels_filename_template") or "")
+        stem_override = render_channels_stem(
+            author,
+            createtime,
+            description,
+            work_id=work_id or identity,
+            resolution=resolution,
+            duration=duration,
+            template=tmpl,
+        )
         filepath = allocate_media_path(
             channels_dir,
             "channels",
@@ -896,8 +1112,9 @@ def _download_channel_asset(
             description,
             suffix=ext,
             use_folders=use_folders,
+            stem_override=stem_override or None,
         )
-        if filepath in known_media_paths(channels_dir, "channels", identity, completed=True):
+        if not force and filepath in known_media_paths(channels_dir, "channels", identity, completed=True):
             return filepath, history_type, True
 
         try:
@@ -913,6 +1130,8 @@ def _download_channel_asset(
                         for idx, img_u in enumerate(img_urls, 1):
                             if cancel_event and cancel_event.is_set():
                                 raise _DownloadCancelled()
+                            if pause_event and pause_event.is_set():
+                                raise _DownloadPaused()
                             sess, resp = open_cdn_response(img_u, stream=False, timeout=30)
                             try:
                                 ct = (resp.headers.get("content-type") or "").lower()
@@ -939,7 +1158,12 @@ def _download_channel_asset(
             # 2. 封面图片下载（禁用 ISAAC-64 XOR 解密）
             elif mode == "cover":
                 _stream_to_file_atomic(
-                    video_url, filepath, decrypt_key=None, cancel_event=cancel_event, progress_cb=progress_cb
+                    video_url,
+                    filepath,
+                    decrypt_key=None,
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb,
+                    pause_event=pause_event,
                 )
             # 3. 音频 MP3 提取（下载视频后由 ffmpeg 转码并删除临时 MP4）
             elif mode == "mp3":
@@ -950,7 +1174,12 @@ def _download_channel_asset(
                 part_mp3 = filepath.with_name(filepath.name + ".part")
                 try:
                     _stream_to_file_atomic(
-                        video_url, tmp_mp4, decrypt_key=decrypt_key, cancel_event=cancel_event, progress_cb=progress_cb
+                        video_url,
+                        tmp_mp4,
+                        decrypt_key=decrypt_key,
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        pause_event=pause_event,
                     )
                     subprocess.run(
                         [ffmpeg_bin, "-y", "-i", str(tmp_mp4), "-vn", "-acodec", "libmp3lame", "-q:a", "2", str(part_mp3)],
@@ -970,7 +1199,12 @@ def _download_channel_asset(
             # 4. 默认视频下载
             else:
                 _stream_to_file_atomic(
-                    video_url, filepath, decrypt_key=decrypt_key, cancel_event=cancel_event, progress_cb=progress_cb
+                    video_url,
+                    filepath,
+                    decrypt_key=decrypt_key,
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb,
+                    pause_event=pause_event,
                 )
 
             size_bytes = filepath.stat().st_size if filepath.exists() else 0
@@ -987,7 +1221,17 @@ def _download_channel_asset(
 
         finish_media(channels_dir, "channels", identity, filepath)
         try:
-            add_channels_history_item(description or filepath.name, history_type, str(filepath), size_bytes)
+            add_channels_history_item(
+                description or filepath.name,
+                history_type,
+                str(filepath),
+                size_bytes,
+                work_id=str(work_id or identity),
+                author=author,
+                cover_url=cover_url,
+                duration=duration,
+                resolution=resolution,
+            )
             write_caption(filepath.with_suffix(".txt"), description)
         except Exception as eh:
             print(f"写入视频号专属下载历史记录失败: {eh}")
@@ -1111,7 +1355,7 @@ def get_history():
         for item in new_items:
             item.pop("_mtime", None)
             history.append(item)
-        save_json(CHANNELS_HISTORY_FILE, history[:200])
+        save_json(CHANNELS_HISTORY_FILE, history[:2000])
 
     return jsonify(history)
 
@@ -1306,15 +1550,25 @@ def get_proxy_status():
     """获取代理服务运行状态与证书信任状态"""
     from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted
     manager = ProxyManager.get_instance()
+    up_proxy = getattr(manager, "upstream_proxy", None)
     payload = {
         "proxy_running": manager.running,
         "cert_installed": check_cert_trusted(),
         "proxy_port": manager.port,
         "cert_path": str(CA_CERT_PATH),
+        "upstream_proxy": up_proxy if isinstance(up_proxy, str) else "",
     }
     cache_info = getattr(manager, "last_cache_cleanup", None)
     if isinstance(cache_info, dict):
         payload["cache_cleanup"] = cache_info
+    try:
+        payload["liteapp_config"] = inspect_channels_liteapp_config()
+    except Exception:
+        pass
+    try:
+        payload["heartbeat"] = load_channels_heartbeat()
+    except Exception:
+        pass
     return jsonify(payload)
 
 
@@ -1337,6 +1591,9 @@ def start_proxy_server():
             cache_info = getattr(manager, "last_cache_cleanup", None)
             if isinstance(cache_info, dict):
                 payload["cache_cleanup"] = cache_info
+            liteapp_info = getattr(manager, "last_liteapp_config", None)
+            if isinstance(liteapp_info, dict):
+                payload["liteapp_config"] = liteapp_info
             if not cert_ok:
                 payload["warning"] = (
                     get_last_cert_install_error()
@@ -1344,7 +1601,7 @@ def start_proxy_server():
                 )
             return jsonify(payload)
         else:
-            return jsonify({"error": "启动同步代理服务失败，端口可能被占用"}), 500
+            return jsonify({"error": "启动同步代理服务失败，端口 5202 可能被占用（可能已有另一个实例在运行，请先退出旧实例后重试）"}), 500
     except Exception as ex:
         return jsonify({"error": str(ex)}), 500
 
@@ -1950,6 +2207,469 @@ def evict_windows_channels_cache_if_idle() -> int:
     return int(res.get("evicted", 0))
 
 
+def _get_wechat_radium_roots() -> list[Path]:
+    roots = []
+    if sys.platform == "darwin":
+        roots.append(
+            Path.home()
+            / "Library"
+            / "Containers"
+            / "com.tencent.xinWeChat"
+            / "Data"
+            / "Documents"
+            / "app_data"
+            / "radium"
+        )
+    elif sys.platform == "win32":
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            base = os.environ.get(env_key)
+            if not base:
+                continue
+            roots.append(Path(base) / "Tencent" / "xwechat" / "radium")
+            roots.append(Path(base) / "Tencent" / "WeChat" / "radium")
+    deduped = []
+    seen = set()
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(r)
+    return deduped
+
+
+def _engine_config_version_key(ver_name: str, cfg_path: Path):
+    try:
+        mtime = os.lstat(cfg_path).st_mtime
+    except Exception:
+        mtime = 0.0
+    parts = [p for p in str(ver_name).strip().split(".") if p != ""]
+    if parts and all(p.isdigit() for p in parts):
+        return (1, tuple(int(p) for p in parts), mtime)
+    return (0, (), mtime)
+
+
+def _liteapp_config_backup_dir() -> Path:
+    return Path(DATA_DIR) / "liteapp_config_backups"
+
+
+def _liteapp_config_backup_path(cfg_path: Path) -> Path:
+    digest = hashlib.sha256(str(cfg_path).encode("utf-8")).hexdigest()[:24]
+    return _liteapp_config_backup_dir() / f"{digest}.json"
+
+
+def _atomic_write_text(path: Path, text: str):
+    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _discover_active_engine_configs(radium_roots=None) -> tuple[list[dict], bool, list[str]]:
+    roots = [Path(r) for r in radium_roots] if radium_roots is not None else _get_wechat_radium_roots()
+    active_entries = []
+    seen_paths = set()
+    tcc_blocked = False
+    errors = []
+
+    def _scan_packages_dir(packages_dir: Path):
+        nonlocal tcc_blocked
+        try:
+            if not _is_real_dir(packages_dir):
+                return
+            pkg_dirs = list(packages_dir.iterdir())
+        except PermissionError:
+            tcc_blocked = True
+            return
+        except Exception as ex:
+            errors.append(str(ex))
+            return
+
+        for pkg_dir in pkg_dirs:
+            try:
+                if not _is_real_dir(pkg_dir):
+                    continue
+                ec_dir = pkg_dir / "engineConfig"
+                if not _is_real_dir(ec_dir):
+                    continue
+                candidates = []
+                for ver_dir in ec_dir.iterdir():
+                    if not _is_real_dir(ver_dir):
+                        continue
+                    for cfg_path in (ver_dir / "dist" / "engineConfig.json", ver_dir / "engineConfig.json"):
+                        try:
+                            st = os.lstat(cfg_path)
+                        except FileNotFoundError:
+                            continue
+                        except PermissionError:
+                            tcc_blocked = True
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            candidates.append((_engine_config_version_key(ver_dir.name, cfg_path), ver_dir.name, cfg_path))
+                            break
+                if not candidates:
+                    continue
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                _, best_ver, best_cfg = candidates[0]
+                norm_key = str(best_cfg.resolve())
+                if norm_key not in seen_paths:
+                    seen_paths.add(norm_key)
+                    active_entries.append({"path": best_cfg, "version": best_ver})
+            except PermissionError:
+                tcc_blocked = True
+            except Exception as ex:
+                errors.append(str(ex))
+
+    for root in roots:
+        try:
+            if not _is_real_dir(root):
+                continue
+        except PermissionError:
+            tcc_blocked = True
+            continue
+        except Exception as ex:
+            errors.append(str(ex))
+            continue
+
+        users_dir = root / "users"
+        try:
+            if _is_real_dir(users_dir):
+                for user_dir in users_dir.iterdir():
+                    if not _is_real_dir(user_dir):
+                        continue
+                    _scan_packages_dir(user_dir / "xworker" / "liteapp" / "local" / "packages")
+        except PermissionError:
+            tcc_blocked = True
+        except Exception as ex:
+            errors.append(str(ex))
+
+        _scan_packages_dir(root / "xworker" / "liteapp" / "local" / "packages")
+
+    return active_entries, tcc_blocked, errors
+
+
+def inspect_channels_liteapp_config(radium_roots=None) -> dict:
+    """只读检测微信视频号 LiteApp engineConfig.json 灰度开关状态。"""
+    wechat_running = is_wechat_running()
+    wechat_version = detect_wechat_version()
+    entries, tcc_blocked, errors = _discover_active_engine_configs(radium_roots=radium_roots)
+
+    active_files = []
+    enabled_count = 0
+    has_backup = False
+
+    for entry in entries:
+        cfg_path = entry["path"]
+        ver = entry["version"]
+        hf = None
+        hfl = None
+        try:
+            raw_text = cfg_path.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict):
+                fs = parsed.get("featureSwitch")
+                if isinstance(fs, dict):
+                    if isinstance(fs.get("handleFinder"), bool):
+                        hf = fs.get("handleFinder")
+                    if isinstance(fs.get("handleFinderLive"), bool):
+                        hfl = fs.get("handleFinderLive")
+        except PermissionError:
+            tcc_blocked = True
+            continue
+        except Exception as ex:
+            errors.append(f"读取 {cfg_path} 失败: {ex}")
+            continue
+
+        bkp_exists = _liteapp_config_backup_path(cfg_path).is_file()
+        if bkp_exists:
+            has_backup = True
+        if hf is True or hfl is True:
+            enabled_count += 1
+        active_files.append({
+            "path": str(cfg_path),
+            "version": ver,
+            "handle_finder": hf,
+            "handle_finder_live": hfl,
+            "has_backup": bkp_exists,
+        })
+
+    if enabled_count > 0:
+        status = "enabled"
+        message = (
+            f"检测到微信已启用视频号 LiteApp 灰度渲染（{enabled_count} 份生效配置中 handleFinder=true），"
+            "页面流量将绕过代理导致无法注入下载/同步按钮。请先彻底退出微信，再点击「关闭 LiteApp 灰度」。"
+        )
+    elif active_files:
+        status = "disabled"
+        message = "视频号 LiteApp 灰度渲染已关闭（handleFinder=false），可正常使用网页注入。"
+    elif tcc_blocked:
+        status = "tcc_blocked"
+        message = (
+            "macOS 系统沙盒保护（TCC）拦截了自动读取微信 engineConfig.json。"
+            "请先使用 Command+Q 退出微信，然后通过访达 (Finder) 按 Command+Shift+G 前往 "
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium "
+            "手动备份并将最新 engineConfig.json 中的 featureSwitch.handleFinder 改为 false。"
+        )
+    elif errors:
+        status = "error"
+        message = "；".join(errors)
+    else:
+        status = "not_found"
+        message = "未检测到微信 LiteApp engineConfig.json（可能为旧版微信或尚未打开过视频号）。"
+
+    return {
+        "status": status,
+        "wechat_running": wechat_running,
+        "wechat_version": wechat_version,
+        "active_files": active_files,
+        "enabled_count": enabled_count,
+        "has_backup": has_backup,
+        "message": message,
+    }
+
+
+def patch_channels_liteapp_config(radium_roots=None, only_if_enabled: bool = False) -> dict:
+    """将生效的微信 LiteApp engineConfig.json 中 handleFinder / handleFinderLive 设为 false，并备份原文件。"""
+    info = inspect_channels_liteapp_config(radium_roots=radium_roots)
+    status = info["status"]
+    if status in ("not_found", "tcc_blocked", "error"):
+        return {
+            **info,
+            "patched": 0,
+            "backup_files": [],
+        }
+
+    targets = []
+    for item in info["active_files"]:
+        hf = item.get("handle_finder")
+        hfl = item.get("handle_finder_live")
+        if only_if_enabled:
+            if hf is True or hfl is True:
+                targets.append(item)
+        else:
+            if hf is not False or hfl is not False:
+                targets.append(item)
+
+    if not targets:
+        return {
+            **info,
+            "status": "already_disabled",
+            "patched": 0,
+            "backup_files": [],
+            "message": "生效的 engineConfig.json 已处于关闭状态（handleFinder=false），无需重复修改。",
+        }
+
+    if is_wechat_running():
+        hint = (
+            "请先使用 Command+Q 彻底退出微信后再执行"
+            if sys.platform == "darwin"
+            else "请先在系统托盘右键彻底退出微信（含后台 WeChatAppEx / Weixin 进程）后再执行"
+        )
+        return {
+            **info,
+            "status": "deferred",
+            "wechat_running": True,
+            "patched": 0,
+            "backup_files": [],
+            "message": f"检测到微信正在运行，且视频号 LiteApp 灰度已开启（handleFinder=true）。{hint}。",
+        }
+
+    backup_dir = _liteapp_config_backup_dir()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    patched_paths = []
+    backup_files = []
+    tcc_blocked = False
+    errors = []
+
+    for item in targets:
+        cfg_path = Path(item["path"])
+        try:
+            st = os.lstat(cfg_path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            raw_text = cfg_path.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                errors.append(f"配置文件格式异常: {cfg_path}")
+                continue
+            bkp_path = _liteapp_config_backup_path(cfg_path)
+            if not bkp_path.exists():
+                bkp_payload = {
+                    "original_path": str(cfg_path),
+                    "backup_time": time.time(),
+                    "raw_content": raw_text,
+                }
+                _atomic_write_text(bkp_path, json.dumps(bkp_payload, ensure_ascii=False, indent=2) + "\n")
+            fs = parsed.get("featureSwitch")
+            if not isinstance(fs, dict):
+                fs = {}
+                parsed["featureSwitch"] = fs
+            fs["handleFinder"] = False
+            fs["handleFinderLive"] = False
+            _atomic_write_text(cfg_path, json.dumps(parsed, ensure_ascii=False, indent=2) + "\n")
+            patched_paths.append(str(cfg_path))
+            backup_files.append(str(bkp_path))
+        except PermissionError:
+            tcc_blocked = True
+        except Exception as ex:
+            errors.append(f"修改 {cfg_path} 失败: {ex}")
+
+    if tcc_blocked and not patched_paths:
+        return {
+            **info,
+            "status": "tcc_blocked",
+            "patched": 0,
+            "backup_files": backup_files,
+            "message": (
+                "macOS 系统沙盒保护（TCC）拦截了修改微信 engineConfig.json。"
+                "请先使用 Command+Q 退出微信，然后通过访达手动修改 featureSwitch.handleFinder 为 false。"
+            ),
+        }
+
+    if errors and not patched_paths:
+        return {
+            **info,
+            "status": "error",
+            "patched": 0,
+            "backup_files": backup_files,
+            "message": "；".join(errors),
+        }
+
+    refreshed = inspect_channels_liteapp_config(radium_roots=radium_roots)
+    return {
+        **refreshed,
+        "status": "patched",
+        "patched": len(patched_paths),
+        "patched_files": patched_paths,
+        "backup_files": backup_files,
+        "has_backup": True,
+        "message": f"已关闭 {len(patched_paths)} 份微信 LiteApp 视频号灰度配置（handleFinder=false），原配置已备份。重新打开微信即可生效。",
+    }
+
+
+def restore_channels_liteapp_config(radium_roots=None) -> dict:
+    """从独立备份目录恢复微信 LiteApp engineConfig.json 原始配置。"""
+    if is_wechat_running():
+        hint = (
+            "请先使用 Command+Q 彻底退出微信后再恢复"
+            if sys.platform == "darwin"
+            else "请先彻底退出微信（含后台进程）后再恢复"
+        )
+        return {
+            "status": "deferred",
+            "wechat_running": True,
+            "restored": 0,
+            "message": f"检测到微信正在运行，{hint}。",
+        }
+
+    backup_dir = _liteapp_config_backup_dir()
+    if not backup_dir.is_dir():
+        return {
+            "status": "no_backup",
+            "wechat_running": False,
+            "restored": 0,
+            "has_backup": False,
+            "message": "未找到可恢复的 engineConfig.json 备份。",
+        }
+
+    resolved_roots = [Path(r).resolve() for r in radium_roots] if radium_roots is not None else None
+    restored_count = 0
+    matched_backups = 0
+    tcc_blocked = False
+    errors = []
+
+    for bkp_file in sorted(backup_dir.glob("*.json")):
+        try:
+            data = json.loads(bkp_file.read_text(encoding="utf-8"))
+            orig_str = data.get("original_path")
+            raw_content = data.get("raw_content")
+            if not orig_str or raw_content is None:
+                continue
+            orig_path = Path(orig_str)
+            if resolved_roots is not None:
+                try:
+                    orig_resolved = orig_path.resolve()
+                except Exception:
+                    orig_resolved = orig_path
+                if not any(orig_resolved == rr or rr in orig_resolved.parents for rr in resolved_roots):
+                    continue
+            matched_backups += 1
+            if not orig_path.parent.is_dir():
+                continue
+            if orig_path.exists():
+                st = os.lstat(orig_path)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+            _atomic_write_text(orig_path, raw_content)
+            bkp_file.unlink()
+            restored_count += 1
+        except PermissionError:
+            tcc_blocked = True
+        except Exception as ex:
+            errors.append(f"恢复失败: {ex}")
+
+    if matched_backups == 0:
+        return {
+            "status": "no_backup",
+            "wechat_running": False,
+            "restored": 0,
+            "has_backup": False,
+            "message": "未找到可恢复的 engineConfig.json 备份。",
+        }
+    if tcc_blocked and restored_count == 0:
+        return {
+            "status": "tcc_blocked",
+            "wechat_running": False,
+            "restored": 0,
+            "message": "macOS 系统沙盒保护（TCC）拦截了恢复 engineConfig.json，请手动还原。",
+        }
+    if errors and restored_count == 0:
+        return {
+            "status": "error",
+            "wechat_running": False,
+            "restored": 0,
+            "message": "；".join(errors),
+        }
+
+    refreshed = inspect_channels_liteapp_config(radium_roots=radium_roots)
+    return {
+        **refreshed,
+        "status": "restored",
+        "restored": restored_count,
+        "message": f"已恢复 {restored_count} 份微信 LiteApp engineConfig.json 原始配置。",
+    }
+
+
+@channels_bp.route("/liteapp-config", methods=["GET"])
+def get_liteapp_config_status():
+    """查询微信 LiteApp engineConfig.json 灰度开关状态"""
+    return jsonify(inspect_channels_liteapp_config())
+
+
+@channels_bp.route("/liteapp-config/disable", methods=["POST"])
+def disable_liteapp_config():
+    """关闭微信 LiteApp 视频号灰度开关（handleFinder=false）"""
+    res = patch_channels_liteapp_config(only_if_enabled=False)
+    if res.get("status") in ("patched", "already_disabled"):
+        return jsonify(res)
+    return jsonify({**res, "error": res.get("message") or "关闭 LiteApp 灰度失败"}), 400
+
+
+@channels_bp.route("/liteapp-config/restore", methods=["POST"])
+def restore_liteapp_config_route():
+    """恢复微信 LiteApp engineConfig.json 原始备份"""
+    res = restore_channels_liteapp_config()
+    if res.get("status") == "restored":
+        return jsonify(res)
+    return jsonify({**res, "error": res.get("message") or "恢复 LiteApp 配置失败"}), 400
+
+
 @channels_bp.route("/clear-cache", methods=["POST"])
 def clear_wechat_cache():
     """清除微信视频号内置浏览器缓存（兼容 macOS 与 Windows 微信 3.x / 4.x）"""
@@ -2020,12 +2740,18 @@ def clear_wechat_cache():
             errors.append(f"删除 {path} 失败: {str(e)}")
 
     if tcc_blocked_paths and sys.platform == "darwin":
+        radium_dir = os.path.expanduser(
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium"
+        )
         return jsonify({
             "error": (
                 "macOS 系统沙盒保护（TCC）拦截了程序直接删除微信容器目录（Operation not permitted）。"
                 "请先用 Command+Q 退出微信，然后通过访达 (Finder) 按 Command+Shift+G 前往 "
                 "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium 手动移走 cache 与 web/profiles。"
-            )
+            ),
+            "status": "tcc_blocked",
+            "code": "TCC_BLOCKED",
+            "radium_dir": radium_dir,
         }), 400
 
     if errors:
@@ -2036,6 +2762,71 @@ def clear_wechat_cache():
     return jsonify({
         "success": True,
         "message": f"已成功清除微信视频号浏览器缓存（清理 {deleted_count} 个目录）！请重启微信后再打开视频号页面。"
+    })
+
+
+@channels_bp.route("/open-radium-dir", methods=["POST"])
+def open_wechat_radium_dir():
+    """在访达 / 文件管理器中打开微信 radium 缓存与配置目录（绕过 TCC 手动操作用）。"""
+    if sys.platform == "darwin":
+        candidates = [
+            os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium"),
+            os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data"),
+            os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat/Data"),
+            os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat"),
+            os.path.expanduser("~/Library/Containers"),
+        ]
+        target = next((p for p in candidates if os.path.isdir(p)), "")
+        if not target:
+            return jsonify({"error": "未找到微信容器目录，请确认电脑已安装并登录过微信。"}), 404
+        res = subprocess.run(["open", target], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            return jsonify({"error": f"无法打开访达目录: {detail or 'open 命令执行失败'}"}), 500
+        return jsonify({
+            "success": True,
+            "path": target,
+            "message": f"已在访达中打开目录：{target}",
+        })
+
+    if sys.platform == "win32":
+        candidates = [
+            os.path.expandvars(r"%APPDATA%\Tencent\xwechat\radium"),
+            os.path.expandvars(r"%APPDATA%\Tencent\WeChat\radium"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Tencent\xwechat\radium"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Tencent\WeChat\radium"),
+        ]
+        target = next((p for p in candidates if os.path.isdir(p)), "")
+        if not target:
+            return jsonify({"error": "未找到微信 radium 目录。"}), 404
+        subprocess.run(["explorer", target], check=False)
+        return jsonify({
+            "success": True,
+            "path": target,
+            "message": f"已在资源管理器中打开目录：{target}",
+        })
+
+    return jsonify({"error": "当前操作系统不支持自动打开微信缓存目录。"}), 400
+
+
+@channels_bp.route("/open-privacy-settings", methods=["POST"])
+def open_macos_privacy_settings():
+    """打开 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」。"""
+    if sys.platform != "darwin":
+        return jsonify({"error": "仅 macOS 支持打开系统隐私与安全性设置"}), 400
+    res = subprocess.run(
+        ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return jsonify({
+            "error": "打开系统设置失败，请手动前往「系统设置 → 隐私与安全性 → 完全磁盘访问权限」"
+        }), 500
+    return jsonify({
+        "success": True,
+        "message": "已打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」",
     })
 
 
@@ -2284,4 +3075,813 @@ def get_author_rss(username):
         + "</channel></rss>"
     )
     return Response(rss_xml, mimetype="application/rss+xml; charset=utf-8")
+
+
+# ── P0/P1: 精确去重、浏览捕获池、互动采集库、心跳诊断、批量导入与多格式导出 ──
+
+
+def _pick_best_spec_url(base_url: str, spec_list, coding_format=None) -> str:
+    if not base_url or not spec_list:
+        return ""
+    candidates = [s for s in spec_list if isinstance(s, dict) and s.get("fileFormat")]
+    if coding_format is not None:
+        candidates = [s for s in candidates if s.get("codingFormat") == coding_format]
+    if not candidates:
+        return ""
+    best = max(
+        candidates,
+        key=lambda s: (
+            int(s.get("levelOrder") or 0),
+            int(s.get("videoBitrate") or s.get("bitrate") or 0),
+            int(s.get("width") or 0) * int(s.get("height") or 0),
+        ),
+    )
+    sep = "&" if "?" in base_url else "?"
+    return f"{base_url}{sep}X-snsvideoflag={best['fileFormat']}"
+
+
+def normalize_channel_feed_record(feed: dict, *, source: str = "browse") -> dict | None:
+    """将原生微信视频号对象、WXU.format_feed 结果或同步条目统一规范为标准作品记录。"""
+    if not isinstance(feed, dict):
+        return None
+    if feed.get("liveInfo") or feed.get("type") == "live":
+        return None
+
+    fid = str(feed.get("id") or feed.get("work_id") or "").strip()
+    if not fid:
+        return None
+
+    obj_desc = feed.get("objectDesc") if isinstance(feed.get("objectDesc"), dict) else {}
+    media_list = obj_desc.get("media") if isinstance(obj_desc.get("media"), list) else []
+    media0 = media_list[0] if media_list and isinstance(media_list[0], dict) else {}
+    contact = feed.get("contact") if isinstance(feed.get("contact"), dict) else {}
+
+    media_type_code = obj_desc.get("mediaType")
+    raw_type = str(feed.get("media_type") or feed.get("type") or "").lower()
+    if raw_type == "picture" or media_type_code == 2:
+        media_type = "picture"
+    else:
+        media_type = "video"
+
+    description = (
+        obj_desc.get("description")
+        or feed.get("description")
+        or feed.get("title")
+        or ((obj_desc.get("flowCardDesc") or {}).get("cardDesc"))
+        or ((obj_desc.get("finderNewlifeDesc") or {}).get("desc"))
+        or ""
+    )
+
+    author = str(
+        feed.get("author")
+        or feed.get("nickname")
+        or contact.get("nickname")
+        or ""
+    ).strip()
+    username = str(
+        feed.get("username")
+        or contact.get("username")
+        or contact.get("id")
+        or ""
+    ).strip()
+    avatar_url = str(
+        feed.get("avatar_url")
+        or contact.get("headUrl")
+        or contact.get("avatar_url")
+        or ""
+    ).strip()
+
+    video_url = ""
+    cover_url = str(feed.get("cover_url") or feed.get("coverUrl") or "").strip()
+    decode_key = str(feed.get("decode_key") or feed.get("key") or "").strip()
+    files = []
+    bgm_url = str(feed.get("bgm_url") or "").strip()
+    specs = feed.get("specs") if isinstance(feed.get("specs"), list) else []
+
+    if media_type == "picture":
+        raw_files = feed.get("files") if isinstance(feed.get("files"), list) else media_list
+        for item in raw_files or []:
+            if isinstance(item, str) and item.strip():
+                files.append(item.strip())
+            elif isinstance(item, dict) and item.get("url"):
+                files.append(str(item.get("url") or "") + str(item.get("urlToken") or ""))
+                if not cover_url:
+                    cover_url = str(item.get("coverUrl") or item.get("thumbUrl") or item.get("url") or "").strip()
+        if not bgm_url:
+            if isinstance(feed.get("bgm"), dict):
+                bgm_url = str(feed["bgm"].get("url") or "").strip()
+            elif isinstance(obj_desc.get("musicInfo"), dict):
+                bgm_url = str(obj_desc["musicInfo"].get("musicPlayUrl") or "").strip()
+        if not files and not feed.get("video_url") and not feed.get("url"):
+            return None
+    else:
+        if media0:
+            video_url = str(media0.get("url") or "") + str(media0.get("urlToken") or "")
+            if not cover_url:
+                cover_url = str(media0.get("coverUrl") or media0.get("thumbUrl") or "").strip()
+            if not decode_key:
+                decode_key = str(media0.get("decodeKey") or "").strip()
+        if not video_url:
+            video_url = str(feed.get("video_url") or feed.get("url") or "").strip()
+
+    raw_specs = media0.get("spec") if isinstance(media0.get("spec"), list) else (feed.get("spec") if isinstance(feed.get("spec"), list) else [])
+    if not specs and raw_specs:
+        specs = [
+            {
+                "file_format": s.get("fileFormat"),
+                "width": s.get("width", 0),
+                "height": s.get("height", 0),
+                "bitrate": s.get("videoBitrate") or s.get("bitrate") or 0,
+                "coding_format": s.get("codingFormat", 0),
+                "level_order": s.get("levelOrder", 0),
+            }
+            for s in raw_specs
+            if isinstance(s, dict) and s.get("fileFormat")
+        ]
+
+    video_url_h264 = str(feed.get("video_url_h264") or "").strip()
+    video_url_h265 = str(feed.get("video_url_h265") or "").strip()
+    if media_type == "video" and video_url and not (video_url_h264 and video_url_h265):
+        if raw_specs:
+            video_url_h265 = video_url_h265 or _pick_best_spec_url(video_url, raw_specs, coding_format=2) or _pick_best_spec_url(video_url, raw_specs) or video_url
+            video_url_h264 = video_url_h264 or _pick_best_spec_url(video_url, raw_specs, coding_format=1) or _pick_best_spec_url(video_url, raw_specs) or video_url
+        else:
+            video_url_h264 = video_url_h264 or video_url
+            video_url_h265 = video_url_h265 or video_url
+
+    width = int(feed.get("width") or media0.get("width") or (specs[0].get("width") if specs else 0) or 0)
+    height = int(feed.get("height") or media0.get("height") or (specs[0].get("height") if specs else 0) or 0)
+    resolution = str(feed.get("resolution") or (f"{width}x{height}" if width > 0 and height > 0 else "")).strip()
+    duration_ms = int(feed.get("duration_ms") or feed.get("duration") or media0.get("videoPlayLen") or 0)
+    file_size = int(feed.get("file_size") or feed.get("size") or media0.get("fileSize") or 0)
+    loc_obj = obj_desc.get("location") if isinstance(obj_desc.get("location"), dict) else {}
+    location = str(feed.get("location") or loc_obj.get("poiName") or loc_obj.get("city") or "").strip()
+
+    return {
+        "id": fid,
+        "media_type": media_type,
+        "description": description,
+        "author": author or username or "未知作者",
+        "username": username,
+        "avatar_url": avatar_url,
+        "cover_url": cover_url,
+        "video_url": video_url,
+        "video_url_h264": video_url_h264,
+        "video_url_h265": video_url_h265,
+        "decode_key": decode_key,
+        "createtime": str(feed.get("createtime") or "0"),
+        "duration_ms": duration_ms,
+        "width": width,
+        "height": height,
+        "resolution": resolution,
+        "file_size": file_size,
+        "location": location,
+        "files": files,
+        "bgm_url": bgm_url,
+        "like_count": int(feed.get("like_count") or feed.get("likeCount") or 0),
+        "comment_count": int(feed.get("comment_count") or feed.get("commentCount") or 0),
+        "forward_count": int(feed.get("forward_count") or feed.get("forwardCount") or 0),
+        "fav_count": int(feed.get("fav_count") or feed.get("favCount") or 0),
+        "specs": specs,
+        "source": str(feed.get("source") or source),
+    }
+
+
+def get_downloaded_work_ids() -> dict:
+    """汇总已成功下载的视频号 work_id -> 本地文件路径映射，供前后端精确去重。"""
+    from backend.media_output import _load_index, _path_index, _safe_recorded_path
+
+    by_id = {}
+    settings = get_settings()
+    base_dir = Path(settings.get("download_dir") or str(OUTPUT_DIR))
+    channels_dir = base_dir / "channels"
+    try:
+        idx = _load_index(_path_index(channels_dir, "channels"))
+        for rec in idx.values():
+            if not isinstance(rec, dict) or not rec.get("completed"):
+                continue
+            wid = str(rec.get("work_id") or "").strip()
+            p = _safe_recorded_path(channels_dir, rec.get("path"))
+            if wid and p is not None and p.exists():
+                by_id[wid] = str(p)
+    except Exception:
+        pass
+
+    with _HISTORY_LOCK:
+        history = load_json(CHANNELS_HISTORY_FILE, [])
+    for item in history if isinstance(history, list) else []:
+        if not isinstance(item, dict):
+            continue
+        wid = str(item.get("work_id") or "").strip()
+        p_str = str(item.get("path") or "").strip()
+        if wid and p_str and wid not in by_id:
+            if item.get("status", "success") == "success" and Path(p_str).exists():
+                by_id[wid] = p_str
+
+    return {"ids": list(by_id.keys()), "by_id": by_id}
+
+
+@channels_bp.route("/downloaded-ids", methods=["GET"])
+def get_downloaded_ids_route():
+    """获取已下载的视频号 work_id 集合，用于精确去重"""
+    return jsonify(get_downloaded_work_ids())
+
+
+def record_browse_feed(feed_or_list, *, source: str = "browse", force: bool = False) -> int:
+    """将微信侧浏览到的视频/图文记录到无感浏览捕获池（按 id 去重）。"""
+    settings = get_settings()
+    if not force and settings.get("channels_browse_capture") is False:
+        return 0
+    max_items = max(50, int(settings.get("channels_browse_max_items") or 500))
+    items_in = feed_or_list if isinstance(feed_or_list, list) else [feed_or_list]
+
+    normalized = []
+    for raw in items_in:
+        rec = normalize_channel_feed_record(raw, source=source)
+        if rec:
+            normalized.append(rec)
+    if not normalized:
+        return 0
+
+    now_ts = int(time.time())
+    with _BROWSE_LOCK:
+        pool = load_json(CHANNELS_BROWSE_FILE, [])
+        if not isinstance(pool, list):
+            pool = []
+        by_id = {str(x.get("id")): x for x in pool if isinstance(x, dict) and x.get("id")}
+        for rec in normalized:
+            fid = rec["id"]
+            existing = by_id.get(fid)
+            if existing:
+                seen_count = int(existing.get("seen_count") or 1) + 1
+                existing.update(rec)
+                existing["seen_count"] = seen_count
+                existing["seen_at"] = now_ts
+            else:
+                rec["seen_count"] = 1
+                rec["seen_at"] = now_ts
+                by_id[fid] = rec
+        merged = sorted(by_id.values(), key=lambda x: int(x.get("seen_at") or 0), reverse=True)[:max_items]
+        save_json(CHANNELS_BROWSE_FILE, merged)
+    return len(normalized)
+
+
+def _filter_feed_items(items: list, *, q: str = "", author: str = "", media_type: str = "") -> list:
+    q_low = str(q or "").strip().lower()
+    a_low = str(author or "").strip().lower()
+    t_low = str(media_type or "").strip().lower()
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if t_low and t_low != "all" and str(it.get("media_type") or "video").lower() != t_low:
+            continue
+        if a_low and a_low not in str(it.get("author") or "").lower() and a_low != str(it.get("username") or "").lower():
+            continue
+        if q_low:
+            hay = f"{it.get('description', '')} {it.get('author', '')} {it.get('username', '')} {it.get('id', '')}".lower()
+            if q_low not in hay:
+                continue
+        out.append(it)
+    return out
+
+
+@channels_bp.route("/browse-history", methods=["GET"])
+def get_browse_history_route():
+    """查询浏览捕获池记录"""
+    q = request.args.get("q", "")
+    author = request.args.get("author", "")
+    media_type = request.args.get("media_type", "")
+    limit = int(request.args.get("limit", 200) or 200)
+    with _BROWSE_LOCK:
+        pool = load_json(CHANNELS_BROWSE_FILE, [])
+    filtered = _filter_feed_items(pool if isinstance(pool, list) else [], q=q, author=author, media_type=media_type)
+    return jsonify({"total": len(pool) if isinstance(pool, list) else 0, "items": filtered[: max(1, limit)]})
+
+
+@channels_bp.route("/browse-history", methods=["POST"])
+def add_browse_history_route():
+    """接收注入脚本上报的浏览记录"""
+    payload = request.get_json() or {}
+    feeds = payload.get("feeds") if isinstance(payload, dict) and isinstance(payload.get("feeds"), list) else payload
+    count = record_browse_feed(feeds, source=str(payload.get("source") or "browse") if isinstance(payload, dict) else "browse")
+    return jsonify({"code": 0, "success": True, "recorded": count})
+
+
+@channels_bp.route("/browse-history", methods=["DELETE"])
+def delete_browse_history_route():
+    """删除单条/多条或清空浏览捕获池"""
+    data = request.get_json(silent=True) or {}
+    ids = set(str(x) for x in (data.get("ids") or []))
+    single_id = request.args.get("id")
+    if single_id:
+        ids.add(str(single_id))
+    with _BROWSE_LOCK:
+        if not ids:
+            save_json(CHANNELS_BROWSE_FILE, [])
+            return jsonify({"success": True, "remaining": 0})
+        pool = load_json(CHANNELS_BROWSE_FILE, [])
+        kept = [x for x in (pool if isinstance(pool, list) else []) if str(x.get("id")) not in ids]
+        save_json(CHANNELS_BROWSE_FILE, kept)
+    return jsonify({"success": True, "remaining": len(kept)})
+
+
+_VALID_COLLECTION_BUCKETS = ("liked", "collected", "play_history")
+
+
+def sync_collection_feeds(bucket: str, feeds: list) -> dict:
+    """将个人点赞/收藏/观看历史同步写入 channels_collections.json。"""
+    if bucket not in _VALID_COLLECTION_BUCKETS:
+        raise ValueError(f"不支持的采集分组: {bucket}")
+    now_ts = int(time.time())
+    normalized = []
+    for raw in feeds or []:
+        rec = normalize_channel_feed_record(raw, source=bucket)
+        if rec:
+            normalized.append(rec)
+
+    added = 0
+    with _COLLECTIONS_LOCK:
+        db = load_json(CHANNELS_COLLECTIONS_FILE, {})
+        if not isinstance(db, dict):
+            db = {}
+        cur = db.get(bucket)
+        if not isinstance(cur, list):
+            cur = []
+        by_id = {str(x.get("id")): x for x in cur if isinstance(x, dict) and x.get("id")}
+        for rec in normalized:
+            fid = rec["id"]
+            if fid in by_id:
+                by_id[fid].update(rec)
+                by_id[fid]["collected_at"] = by_id[fid].get("collected_at") or now_ts
+            else:
+                rec["collected_at"] = now_ts
+                by_id[fid] = rec
+                added += 1
+        merged = sorted(by_id.values(), key=lambda x: int(x.get("createtime") or x.get("collected_at") or 0), reverse=True)
+        db[bucket] = merged[:2000]
+        save_json(CHANNELS_COLLECTIONS_FILE, db)
+        counts = {b: len(db.get(b) or []) for b in _VALID_COLLECTION_BUCKETS}
+    return {"bucket": bucket, "added": added, "total": len(merged), "counts": counts}
+
+
+@channels_bp.route("/collections", methods=["GET"])
+def get_collections_route():
+    """查询我的点赞/收藏/观看历史采集库"""
+    bucket = request.args.get("bucket", "liked")
+    if bucket not in _VALID_COLLECTION_BUCKETS:
+        return jsonify({"error": f"无效分组: {bucket}"}), 400
+    q = request.args.get("q", "")
+    media_type = request.args.get("media_type", "")
+    with _COLLECTIONS_LOCK:
+        db = load_json(CHANNELS_COLLECTIONS_FILE, {})
+        if not isinstance(db, dict):
+            db = {}
+        counts = {b: len(db.get(b) or []) for b in _VALID_COLLECTION_BUCKETS}
+        items = list(db.get(bucket) or [])
+    filtered = _filter_feed_items(items, q=q, media_type=media_type)
+    return jsonify({"bucket": bucket, "counts": counts, "items": filtered})
+
+
+@channels_bp.route("/collections/sync", methods=["POST"])
+def sync_collections_route():
+    """接收注入脚本同步的点赞/收藏/观看历史"""
+    payload = request.get_json() or {}
+    bucket = str(payload.get("bucket") or "liked").strip()
+    feeds = payload.get("feeds") or []
+    try:
+        res = sync_collection_feeds(bucket, feeds)
+        return jsonify({"code": 0, "success": True, **res})
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except Exception as ex:
+        return jsonify({"error": str(ex)}), 500
+
+
+@channels_bp.route("/collections", methods=["DELETE"])
+def delete_collections_route():
+    """删除或清空指定采集分组"""
+    bucket = request.args.get("bucket") or (request.get_json(silent=True) or {}).get("bucket") or "liked"
+    if bucket not in _VALID_COLLECTION_BUCKETS:
+        return jsonify({"error": f"无效分组: {bucket}"}), 400
+    data = request.get_json(silent=True) or {}
+    ids = set(str(x) for x in (data.get("ids") or []))
+    with _COLLECTIONS_LOCK:
+        db = load_json(CHANNELS_COLLECTIONS_FILE, {})
+        if not isinstance(db, dict):
+            db = {}
+        if not ids:
+            db[bucket] = []
+        else:
+            db[bucket] = [x for x in (db.get(bucket) or []) if str(x.get("id")) not in ids]
+        save_json(CHANNELS_COLLECTIONS_FILE, db)
+        counts = {b: len(db.get(b) or []) for b in _VALID_COLLECTION_BUCKETS}
+    return jsonify({"success": True, "bucket": bucket, "counts": counts})
+
+
+def save_channels_heartbeat(payload: dict) -> dict:
+    """持久化微信视频号注入页面发来的实时连接心跳。"""
+    entry = {
+        "ts": time.time(),
+        "mode": str(payload.get("mode") or "web"),
+        "page": str(payload.get("page") or ""),
+        "url": str(payload.get("url") or "")[:300],
+        "api_ready": bool(payload.get("api_ready")),
+        "ready_apis": int(payload.get("ready_apis") or 0),
+        "username": str(payload.get("username") or ""),
+        "nickname": str(payload.get("nickname") or ""),
+    }
+    with _HEARTBEAT_LOCK:
+        save_json(CHANNELS_HEARTBEAT_FILE, entry)
+    return entry
+
+
+def load_channels_heartbeat() -> dict:
+    """读取最近一次微信视频号页面心跳，并计算连通状态。"""
+    with _HEARTBEAT_LOCK:
+        data = load_json(CHANNELS_HEARTBEAT_FILE, {})
+    if not isinstance(data, dict) or not data.get("ts"):
+        return {"connected": False, "age_sec": None, "mode": "", "page": "", "api_ready": False, "ready_apis": 0}
+    age_sec = max(0, int(time.time() - float(data["ts"])))
+    return {
+        **data,
+        "age_sec": age_sec,
+        "connected": age_sec <= 45,
+    }
+
+
+@channels_bp.route("/heartbeat", methods=["POST"])
+def post_channels_heartbeat():
+    """接收注入脚本心跳上报"""
+    payload = request.get_json(silent=True) or {}
+    entry = save_channels_heartbeat(payload)
+    return jsonify({"code": 0, "success": True, "heartbeat": entry})
+
+
+@channels_bp.route("/diagnostics", methods=["GET"])
+def get_channels_diagnostics():
+    """返回视频号端到端链路诊断状态（代理/证书/VPN链/微信进程/LiteApp灰度/页面心跳/队列概览）"""
+    from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted
+    from backend.channels_queue import get_channels_queue
+
+    manager = ProxyManager.get_instance()
+    up_proxy = getattr(manager, "upstream_proxy", None)
+    payload = {
+        "proxy_running": manager.running,
+        "proxy_port": manager.port,
+        "upstream_proxy": up_proxy if isinstance(up_proxy, str) else "",
+        "cert_installed": check_cert_trusted(),
+        "cert_path": str(CA_CERT_PATH),
+        "wechat_running": is_wechat_running(),
+        "wechat_version": detect_wechat_version(),
+        "cache_cleanup": getattr(manager, "last_cache_cleanup", None),
+        "heartbeat": load_channels_heartbeat(),
+        "queue_summary": get_channels_queue().list_state().get("summary", {}),
+    }
+    try:
+        payload["liteapp_config"] = inspect_channels_liteapp_config()
+    except Exception as ex:
+        payload["liteapp_config"] = {"status": "error", "message": str(ex)}
+    return jsonify(payload)
+
+
+def _extract_all_channels_urls(text: str) -> list[str]:
+    found = re.findall(
+        r"https?://(?:weixin\.qq\.com/sph/[A-Za-z0-9_-]+|channels\.weixin\.qq\.com/[^\s\"'<>，。！？]+)",
+        str(text or ""),
+    )
+    deduped = []
+    seen = set()
+    for u in found:
+        clean_u = u.rstrip(".,;:!?，。；：！？")
+        if clean_u not in seen:
+            seen.add(clean_u)
+            deduped.append(clean_u)
+    return deduped
+
+
+@channels_bp.route("/batch-parse", methods=["POST"])
+def batch_parse_channels():
+    """批量解析视频号分享链接，或直接解析标准/nobiyou JSON 视频导入清单。"""
+    data = request.get_json() or {}
+    # 1. 支持直接 JSON 清单导入（标准数组或 {"videos": [...]}）
+    raw_items = data.get("items")
+    if isinstance(raw_items, dict) and isinstance(raw_items.get("videos"), list):
+        raw_items = raw_items["videos"]
+    if isinstance(raw_items, list):
+        normalized = []
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            url = str(it.get("url") or it.get("video_url") or "").strip()
+            if not url:
+                continue
+            normalized.append({
+                "work_id": str(it.get("id") or it.get("work_id") or ""),
+                "url": url,
+                "title": str(it.get("title") or it.get("description") or "未命名视频"),
+                "author": str(it.get("authorName") or it.get("author") or it.get("nickname") or ""),
+                "decrypt_key": str(it.get("key") or it.get("decrypt_key") or ""),
+                "createtime": str(it.get("createtime") or ""),
+                "cover_url": str(it.get("coverUrl") or it.get("cover_url") or ""),
+            })
+        return jsonify({"mode": "json", "results": [{"ok": True, "item": it} for it in normalized], "ok_count": len(normalized), "fail_count": 0})
+
+    # 2. 批量分享链接解析
+    urls = []
+    if isinstance(data.get("links"), list):
+        for l in data["links"]:
+            urls.extend(_extract_all_channels_urls(str(l)))
+    if data.get("text"):
+        urls.extend(_extract_all_channels_urls(str(data["text"])))
+
+    deduped = []
+    seen = set()
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            deduped.append(u)
+
+    if not deduped:
+        return jsonify({"error": "未在输入中检测到有效的视频号分享链接"}), 400
+
+    results = []
+    ok_count = 0
+    fail_count = 0
+    for u in deduped[:30]:
+        res, err = _resolve_channels_share_profile(u)
+        if res and isinstance(res.get("data"), dict) and res["data"].get("feedInfo"):
+            fi = res["data"]["feedInfo"]
+            ai = res["data"].get("authorInfo") or {}
+            best_url = fi.get("videoUrl") or (fi.get("h265VideoInfo") or {}).get("videoUrl") or (fi.get("h264VideoInfo") or {}).get("videoUrl") or ""
+            ok_count += 1
+            results.append({
+                "ok": True,
+                "share_url": u,
+                "item": {
+                    "work_id": str(fi.get("id") or ""),
+                    "url": best_url,
+                    "video_url": fi.get("videoUrl") or "",
+                    "video_url_h264": (fi.get("h264VideoInfo") or {}).get("videoUrl") or "",
+                    "video_url_h265": (fi.get("h265VideoInfo") or {}).get("videoUrl") or "",
+                    "title": fi.get("description") or "未命名视频",
+                    "author": ai.get("nickname") or "",
+                    "createtime": str(fi.get("createtime") or ""),
+                    "cover_url": fi.get("coverUrl") or "",
+                    "decrypt_key": str(fi.get("decodeKey") or (fi.get("media") or {}).get("decodeKey") or ""),
+                },
+            })
+        else:
+            fail_count += 1
+            results.append({"ok": False, "share_url": u, "error": err or "解析失败"})
+
+    return jsonify({"mode": "links", "results": results, "ok_count": ok_count, "fail_count": fail_count})
+
+
+@channels_bp.route("/export", methods=["POST"])
+def export_channels_data():
+    """多格式导出（CSV/JSON/TXT/Markdown），支持作者作品、浏览捕获、下载历史、互动采集库及失败队列。"""
+    data = request.get_json() or {}
+    scope = str(data.get("scope") or "author").strip()
+    fmt = str(data.get("format") or "csv").strip().lower()
+    username = str(data.get("username") or "").strip()
+    bucket = str(data.get("bucket") or "liked").strip()
+    filter_ids = set(str(x) for x in (data.get("ids") or []))
+
+    rows = []
+    filename_prefix = f"channels_{scope}"
+
+    if scope == "author":
+        with FEEDS_LOCK:
+            feeds_db = load_json(CHANNELS_FEEDS_FILE, {})
+        items = list(feeds_db.get(username, [])) if username else []
+        for it in items:
+            if filter_ids and str(it.get("id")) not in filter_ids:
+                continue
+            rows.append({
+                "id": it.get("id", ""),
+                "author": it.get("nickname") or username,
+                "title": it.get("description") or "",
+                "media_type": it.get("media_type") or "video",
+                "createtime": it.get("createtime") or "",
+                "resolution": it.get("resolution") or "",
+                "duration_ms": it.get("duration_ms") or 0,
+                "like_count": it.get("like_count") or 0,
+                "comment_count": it.get("comment_count") or 0,
+                "fav_count": it.get("fav_count") or 0,
+                "url": it.get("video_url_h265") or it.get("video_url_h264") or it.get("video_url") or "",
+                "cover_url": it.get("cover_url") or "",
+                "key": it.get("decode_key") or "",
+            })
+    elif scope == "browse":
+        with _BROWSE_LOCK:
+            pool = load_json(CHANNELS_BROWSE_FILE, [])
+        for it in pool if isinstance(pool, list) else []:
+            if filter_ids and str(it.get("id")) not in filter_ids:
+                continue
+            rows.append({
+                "id": it.get("id", ""),
+                "author": it.get("author") or "",
+                "title": it.get("description") or "",
+                "media_type": it.get("media_type") or "video",
+                "createtime": it.get("createtime") or "",
+                "resolution": it.get("resolution") or "",
+                "duration_ms": it.get("duration_ms") or 0,
+                "like_count": it.get("like_count") or 0,
+                "comment_count": it.get("comment_count") or 0,
+                "fav_count": it.get("fav_count") or 0,
+                "url": it.get("video_url_h265") or it.get("video_url_h264") or it.get("video_url") or "",
+                "cover_url": it.get("cover_url") or "",
+                "key": it.get("decode_key") or "",
+            })
+    elif scope == "collections":
+        with _COLLECTIONS_LOCK:
+            db = load_json(CHANNELS_COLLECTIONS_FILE, {})
+        for it in (db.get(bucket) or []) if isinstance(db, dict) else []:
+            if filter_ids and str(it.get("id")) not in filter_ids:
+                continue
+            rows.append({
+                "id": it.get("id", ""),
+                "author": it.get("author") or "",
+                "title": it.get("description") or "",
+                "media_type": it.get("media_type") or "video",
+                "createtime": it.get("createtime") or "",
+                "resolution": it.get("resolution") or "",
+                "duration_ms": it.get("duration_ms") or 0,
+                "like_count": it.get("like_count") or 0,
+                "comment_count": it.get("comment_count") or 0,
+                "fav_count": it.get("fav_count") or 0,
+                "url": it.get("video_url_h265") or it.get("video_url_h264") or it.get("video_url") or "",
+                "cover_url": it.get("cover_url") or "",
+                "key": it.get("decode_key") or "",
+            })
+    elif scope == "history":
+        with _HISTORY_LOCK:
+            hist = load_json(CHANNELS_HISTORY_FILE, [])
+        for it in hist if isinstance(hist, list) else []:
+            rows.append({
+                "id": it.get("work_id") or "",
+                "author": it.get("author") or "",
+                "title": it.get("title") or "",
+                "media_type": it.get("type") or "",
+                "size": it.get("size") or "",
+                "time": it.get("time") or "",
+                "path": it.get("path") or "",
+                "resolution": it.get("resolution") or "",
+            })
+    elif scope == "queue_failed":
+        from backend.channels_queue import get_channels_queue
+        rows = get_channels_queue().export_failed()
+    else:
+        return jsonify({"error": f"不支持的导出范围: {scope}"}), 400
+
+    if fmt == "json":
+        body = json.dumps(rows, ensure_ascii=False, indent=2)
+        mime = "application/json; charset=utf-8"
+        ext = "json"
+    elif fmt == "txt":
+        lines = []
+        for r in rows:
+            u = r.get("url") or r.get("path") or ""
+            if u:
+                lines.append(u)
+        body = "\n".join(lines) + ("\n" if lines else "")
+        mime = "text/plain; charset=utf-8"
+        ext = "txt"
+    elif fmt == "md":
+        md_lines = [f"# 视频号导出 ({scope})", ""]
+        for i, r in enumerate(rows, 1):
+            title = str(r.get("title") or r.get("id") or f"作品 {i}").replace("\n", " ")
+            author = r.get("author") or ""
+            url = r.get("url") or r.get("path") or ""
+            md_lines.append(f"{i}. **{title}**" + (f" — {author}" if author else ""))
+            if url:
+                md_lines.append(f"   - 链接/路径: `{url}`")
+        body = "\n".join(md_lines) + "\n"
+        mime = "text/markdown; charset=utf-8"
+        ext = "md"
+    else:
+        # CSV with UTF-8 BOM for seamless Excel open on Windows/macOS
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        fieldnames = list(rows[0].keys()) if rows else ["id", "author", "title", "url"]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k, "") for k in fieldnames})
+        body = buf.getvalue()
+        mime = "text/csv; charset=utf-8"
+        ext = "csv"
+
+    return Response(
+        body.encode("utf-8"),
+        mimetype=mime,
+        headers={"Content-Disposition": f'attachment; filename="{filename_prefix}.{ext}"'},
+    )
+
+
+# ── Persistent Concurrent Download Queue Endpoints ───────────────────────
+
+
+@channels_bp.route("/queue", methods=["GET"])
+def get_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    status_filter = request.args.get("status")
+    return jsonify(get_channels_queue().list_state(status=status_filter))
+
+
+@channels_bp.route("/queue/enqueue", methods=["POST"])
+def enqueue_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    payload = request.get_json() or {}
+    items = payload.get("items") if isinstance(payload, dict) and isinstance(payload.get("items"), list) else (
+        payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) and (payload.get("url") or payload.get("files")) else [])
+    )
+    force = bool(payload.get("force")) if isinstance(payload, dict) else False
+    if not items:
+        return jsonify({"error": "队列任务不能为空"}), 400
+    res = get_channels_queue().enqueue(items, force=force)
+    return jsonify({"code": 0, "success": True, **res})
+
+
+@channels_bp.route("/queue/concurrency", methods=["POST"])
+def set_channels_queue_concurrency_route():
+    from backend.channels_queue import get_channels_queue
+    payload = request.get_json() or {}
+    try:
+        val = int(payload.get("concurrency", 2))
+    except Exception:
+        val = 2
+    applied = get_channels_queue().set_concurrency(val)
+    return jsonify({"success": True, "concurrency": applied})
+
+
+@channels_bp.route("/queue/pause/<task_id>", methods=["POST"])
+def pause_channels_queue_task_route(task_id):
+    from backend.channels_queue import get_channels_queue
+    if not get_channels_queue().pause_task(task_id):
+        return jsonify({"error": "未找到任务"}), 404
+    return jsonify({"success": True})
+
+
+@channels_bp.route("/queue/resume/<task_id>", methods=["POST"])
+def resume_channels_queue_task_route(task_id):
+    from backend.channels_queue import get_channels_queue
+    if not get_channels_queue().resume_task(task_id):
+        return jsonify({"error": "未找到任务"}), 404
+    return jsonify({"success": True})
+
+
+@channels_bp.route("/queue/cancel/<task_id>", methods=["POST"])
+def cancel_channels_queue_task_route(task_id):
+    from backend.channels_queue import get_channels_queue
+    if not get_channels_queue().cancel_task(task_id):
+        return jsonify({"error": "未找到任务"}), 404
+    return jsonify({"success": True})
+
+
+@channels_bp.route("/queue/retry/<task_id>", methods=["POST"])
+def retry_channels_queue_task_route(task_id):
+    from backend.channels_queue import get_channels_queue
+    if not get_channels_queue().retry_task(task_id):
+        return jsonify({"error": "未找到任务"}), 404
+    return jsonify({"success": True})
+
+
+@channels_bp.route("/queue/<task_id>", methods=["DELETE"])
+def delete_channels_queue_task_route(task_id):
+    from backend.channels_queue import get_channels_queue
+    if not get_channels_queue().delete_task(task_id):
+        return jsonify({"error": "未找到任务"}), 404
+    return jsonify({"success": True})
+
+
+@channels_bp.route("/queue/pause-all", methods=["POST"])
+def pause_all_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    return jsonify({"success": True, **get_channels_queue().pause_all()})
+
+
+@channels_bp.route("/queue/resume-all", methods=["POST"])
+def resume_all_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    return jsonify({"success": True, **get_channels_queue().resume_all()})
+
+
+@channels_bp.route("/queue/retry-failed", methods=["POST"])
+def retry_failed_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    return jsonify({"success": True, **get_channels_queue().retry_all_failed()})
+
+
+@channels_bp.route("/queue/clear-finished", methods=["POST"])
+def clear_finished_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    return jsonify({"success": True, **get_channels_queue().clear_finished()})
+
+
+@channels_bp.route("/queue/export-failed", methods=["GET"])
+def export_failed_channels_queue_route():
+    from backend.channels_queue import get_channels_queue
+    return jsonify({"items": get_channels_queue().export_failed()})
 

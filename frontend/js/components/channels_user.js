@@ -6,7 +6,12 @@ const ChannelsUserPage = {
     authorInfo: null,
     videos: [],
     history: [],
+    downloadedById: {},
     selectedIds: new Set(),
+    filterQuery: '',
+    filterType: 'all',
+    filterStatus: 'all',
+    sortBy: 'newest',
     isDownloadingBatch: false,
     isBatchDownloadingCanceled: false,
 
@@ -52,25 +57,45 @@ const ChannelsUserPage = {
                     <!-- 作品管理卡片 -->
                     <div class="card animate-fade-in">
                         <!-- 头部操作栏 -->
-                        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: var(--spacing-md); margin-bottom: var(--spacing-md); flex-wrap: wrap; gap: var(--spacing-sm);">
-                            <div style="display: flex; align-items: center; gap: 12px;">
+                        <div class="ch-toolbar">
+                            <div class="ch-toolbar-group">
                                 <input type="checkbox" id="check-all-videos" onchange="ChannelsUserPage.toggleSelectAll(this)" style="width: 18px; height: 18px; cursor: pointer;">
-                                <label for="check-all-videos" style="font-weight: 600; cursor: pointer; user-select: none;">全选作品</label>
-                                <span id="selected-summary-text" style="font-size: 0.85rem; color: var(--text-muted);">已选 0 个视频</span>
+                                <label for="check-all-videos" style="font-weight: 600; cursor: pointer; user-select: none;">全选</label>
+                                <button class="btn btn-secondary btn-sm" onclick="ChannelsUserPage.selectUndownloaded()" style="font-size:0.8rem;">仅选未下载</button>
+                                <span id="selected-summary-text" style="font-size: 0.85rem; color: var(--text-muted);">已选 0 个作品</span>
                             </div>
-                            <div style="display: flex; gap: var(--spacing-md); align-items: center; flex-wrap: wrap;">
-                                <div style="display: flex; align-items: center; gap: 6px;">
-                                    <span style="font-size: 0.85rem; color: var(--text-secondary);">下载画质:</span>
-                                    <select id="user-quality-select" class="form-select" style="font-size: 0.85rem; padding: 6px 10px; border-radius: 8px; background: var(--bg-input); border: 1px solid var(--border-color); color: var(--text-primary); width: 160px; outline: none;">
-                                        <option value="raw">原始视频 (最高画质)</option>
-                                        <option value="h265">H265 极高画质 (HEVC)</option>
-                                        <option value="h264">H264 标准兼容 (AVC)</option>
-                                        <option value="default" selected>默认画质</option>
-                                    </select>
-                                </div>
-                                <button class="btn btn-primary btn-sm" id="btn-batch-download" onclick="ChannelsUserPage.downloadSelected()" style="font-size: 0.85rem; padding: 6px 16px; font-weight: 500;" disabled>
-                                    📥 批量下载已选 (0)
+                            <div class="ch-toolbar-group">
+                                <input type="text" id="user-filter-q" class="form-input" placeholder="搜索作品标题..." style="width:170px;padding:5px 10px;font-size:0.82rem;" oninput="ChannelsUserPage.onFilterChange()">
+                                <select id="user-filter-type" class="form-select" style="width:96px;padding:5px 8px;font-size:0.82rem;" onchange="ChannelsUserPage.onFilterChange()">
+                                    <option value="all">全部类型</option>
+                                    <option value="video">视频</option>
+                                    <option value="picture">图文</option>
+                                </select>
+                                <select id="user-filter-status" class="form-select" style="width:96px;padding:5px 8px;font-size:0.82rem;" onchange="ChannelsUserPage.onFilterChange()">
+                                    <option value="all">全部状态</option>
+                                    <option value="undownloaded">未下载</option>
+                                    <option value="downloaded">已下载</option>
+                                </select>
+                                <select id="user-sort-by" class="form-select" style="width:105px;padding:5px 8px;font-size:0.82rem;" onchange="ChannelsUserPage.onFilterChange()">
+                                    <option value="newest">最新发布</option>
+                                    <option value="likes">最多点赞</option>
+                                    <option value="duration">最长时长</option>
+                                </select>
+                                <select id="user-quality-select" class="form-select" style="font-size: 0.82rem; padding: 5px 8px; width: 138px;">
+                                    <option value="raw">原始视频 (原画)</option>
+                                    <option value="h265">H265 极高画质</option>
+                                    <option value="h264">H264 标准兼容</option>
+                                    <option value="default" selected>默认画质</option>
+                                </select>
+                                <label style="font-size:0.8rem;display:flex;align-items:center;gap:4px;color:var(--text-secondary);" title="勾选后忽略已下载记录强制重新入队">
+                                    <input type="checkbox" id="user-force-redownload"> 强下
+                                </label>
+                                <button class="btn btn-primary btn-sm" id="btn-batch-download" onclick="ChannelsUserPage.downloadSelected()" style="font-size: 0.84rem; padding: 6px 14px; font-weight: 500;" disabled>
+                                    📥 加入下载队列 (0)
                                 </button>
+                                <button class="btn btn-secondary btn-sm" onclick="ChannelsUserPage.exportAuthor('csv')" style="font-size:0.8rem;">导出 CSV</button>
+                                <button class="btn btn-secondary btn-sm" onclick="ChannelsUserPage.exportAuthor('json')" style="font-size:0.8rem;">JSON</button>
+                                <button class="btn btn-secondary btn-sm" onclick="ChannelsUserPage.exportAuthor('txt')" style="font-size:0.8rem;">TXT</button>
                             </div>
                         </div>
 
@@ -262,9 +287,83 @@ const ChannelsUserPage = {
 
     async loadHistory() {
         try {
-            this.history = await API.channels.getHistory();
+            const [hist, dlRes] = await Promise.all([
+                API.channels.getHistory(),
+                API.channels.getDownloadedIds().catch(() => ({ by_id: {} })),
+            ]);
+            this.history = hist || [];
+            this.downloadedById = (dlRes && dlRes.by_id) || {};
         } catch (e) {
             console.error('加载视频号历史失败:', e);
+        }
+    },
+
+    onFilterChange() {
+        this.filterQuery = (document.getElementById('user-filter-q')?.value || '').trim().toLowerCase();
+        this.filterType = document.getElementById('user-filter-type')?.value || 'all';
+        this.filterStatus = document.getElementById('user-filter-status')?.value || 'all';
+        this.sortBy = document.getElementById('user-sort-by')?.value || 'newest';
+        this.renderVideos();
+    },
+
+    _isVideoDownloaded(video) {
+        if (this.downloadedById && video.id && this.downloadedById[video.id]) {
+            return { downloaded: true, path: this.downloadedById[video.id] };
+        }
+        const hit = this.history.find(h => {
+            if (h.work_id && video.id && h.work_id === video.id) return true;
+            return h.title === (video.description || video.id) ||
+                   (h.path && video.description && h.path.includes(video.description));
+        });
+        return { downloaded: !!hit, path: hit ? hit.path : '' };
+    },
+
+    _getFilteredVideos() {
+        let list = this.videos.slice();
+        if (this.filterQuery) {
+            list = list.filter(v => `${v.description || ''} ${v.id || ''}`.toLowerCase().includes(this.filterQuery));
+        }
+        if (this.filterType !== 'all') {
+            list = list.filter(v => (v.media_type || 'video') === this.filterType);
+        }
+        if (this.filterStatus !== 'all') {
+            list = list.filter(v => {
+                const isDl = this._isVideoDownloaded(v).downloaded;
+                return this.filterStatus === 'downloaded' ? isDl : !isDl;
+            });
+        }
+        if (this.sortBy === 'likes') {
+            list.sort((a, b) => Number(b.like_count || 0) - Number(a.like_count || 0));
+        } else if (this.sortBy === 'duration') {
+            list.sort((a, b) => Number(b.duration_ms || 0) - Number(a.duration_ms || 0));
+        } else {
+            list.sort((a, b) => Number(b.createtime || 0) - Number(a.createtime || 0));
+        }
+        return list;
+    },
+
+    selectUndownloaded() {
+        this.selectedIds.clear();
+        this._getFilteredVideos().forEach(v => {
+            if (!this._isVideoDownloaded(v).downloaded) {
+                this.selectedIds.add(v.id);
+            }
+        });
+        this.renderVideos();
+    },
+
+    async exportAuthor(format) {
+        const ids = this.selectedIds.size > 0 ? Array.from(this.selectedIds) : [];
+        try {
+            await API.channels.exportData({
+                scope: 'author',
+                username: this.username,
+                format,
+                ids,
+            });
+            Toast.success(`已导出作者作品 (${format.toUpperCase()})`);
+        } catch (err) {
+            Toast.error('导出失败: ' + err.message);
         }
     },
 
@@ -342,7 +441,8 @@ const ChannelsUserPage = {
 
         grid.innerHTML = '';
 
-        if (this.videos.length === 0) {
+        const filtered = this._getFilteredVideos();
+        if (filtered.length === 0) {
             grid.style.display = 'none';
             empty.style.display = 'block';
             this.updateBatchButtonState();
@@ -352,14 +452,15 @@ const ChannelsUserPage = {
         grid.style.display = 'grid';
         empty.style.display = 'none';
 
-        grid.innerHTML = this.videos.map(video => {
+        grid.innerHTML = filtered.map(video => {
             const isChecked = this.selectedIds.has(video.id);
             const pubDate = this.formatDate(video.createtime);
-            const downloadedItem = this.history.find(h => {
-                return h.title === (video.description || video.id) || 
-                       (h.path && video.description && h.path.includes(video.description));
-            });
-            const isDownloaded = !!downloadedItem;
+            const dlState = this._isVideoDownloaded(video);
+            const isDownloaded = dlState.downloaded;
+            const dlPath = dlState.path;
+            const isPic = video.media_type === 'picture';
+            const durSec = Math.floor(Number(video.duration_ms || 0) / 1000);
+            const durLabel = durSec > 0 ? `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}` : '';
 
             return `
                 <div class="video-card card" 
@@ -383,16 +484,19 @@ const ChannelsUserPage = {
                                    style="width: 20px; height: 20px; cursor: pointer; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.3));">
                         </div>
 
-                        <!-- 下载完毕角标 -->
-                        ${isDownloaded ? `
-                            <span class="badge badge-success" style="position: absolute; top: 10px; right: 10px; z-index: 5; background: var(--primary); color: white; border-radius: 4px; font-size: 0.75rem; padding: 2px 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">
-                                已下载
-                            </span>
-                        ` : ''}
+                        <div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:4px;">
+                            <span class="ch-overlay-pill ${isPic ? 'pic' : ''}">${isPic ? '图文' : '视频'}</span>
+                            ${isDownloaded ? `<span class="ch-overlay-pill ok">已下载</span>` : ''}
+                        </div>
+
+                        <div style="position:absolute;bottom:8px;left:8px;z-index:5;display:flex;gap:4px;">
+                            ${durLabel ? `<span class="ch-overlay-pill">⏱ ${durLabel}</span>` : ''}
+                            ${video.resolution ? `<span class="ch-overlay-pill">${this.esc(video.resolution)}</span>` : ''}
+                        </div>
  
                         <!-- 播放角标 (如果已下载且有本地路径) -->
-                        ${isDownloaded && downloadedItem.path ? `
-                            <div class="action-btn" onclick="event.stopPropagation(); ChannelsUserPage.playLocalVideo('${this.esc(downloadedItem.path)}')" 
+                        ${isDownloaded && dlPath ? `
+                            <div class="action-btn" onclick="event.stopPropagation(); ChannelsUserPage.playLocalVideo(${JSON.stringify(dlPath).replace(/"/g, '&quot;')})" 
                                  style="position: absolute; top: calc(50% - 22px); left: calc(50% - 22px); width: 44px; height: 44px; background: rgba(7,193,96,0.9); border-radius: 50%; display: flex; align-items: center; justify-content: center; color: white; cursor: pointer; box-shadow: 0 4px 10px rgba(0,0,0,0.3); transition: transform 0.2s;"
                                  onmouseenter="this.style.transform='scale(1.1)';" onmouseleave="this.style.transform='scale(1)';">
                                 <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
@@ -408,15 +512,20 @@ const ChannelsUserPage = {
                             <h3 style="font-size: 0.95rem; font-weight: 600; margin: 0 0 6px 0; color: var(--text-primary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.4;" title="${this.esc(video.description || '无标题')}">
                                 ${this.esc(video.description || '无标题')}
                             </h3>
-                            <div style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 12px;">
-                                📅 发布时间: ${pubDate}
+                            <div style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 6px;">
+                                📅 ${pubDate}
+                            </div>
+                            <div class="ch-meta-stats">
+                                ${video.like_count ? `<span>👍 ${video.like_count}</span>` : ''}
+                                ${video.comment_count ? `<span>💬 ${video.comment_count}</span>` : ''}
+                                ${video.fav_count ? `<span>❤️ ${video.fav_count}</span>` : ''}
                             </div>
                         </div>
 
                         <!-- 底部动作条 -->
                         <div style="display: flex; gap: var(--spacing-xs); margin-top: auto; border-top: 1px solid rgba(0,0,0,0.05); padding-top: var(--spacing-sm);" onclick="event.stopPropagation()">
-                            ${isDownloaded && downloadedItem.path ? `
-                                <button class="btn btn-secondary btn-sm" onclick="ChannelsUserPage.openLocalParent('${this.esc(downloadedItem.path)}')" style="flex: 1; font-size: 0.8rem; padding: 6px; border-radius: 6px;">
+                            ${isDownloaded && dlPath ? `
+                                <button class="btn btn-secondary btn-sm" onclick="ChannelsUserPage.openLocalParent(${JSON.stringify(dlPath).replace(/"/g, '&quot;')})" style="flex: 1; font-size: 0.8rem; padding: 6px; border-radius: 6px;">
                                     📂 定位文件夹
                                 </button>
                             ` : `
@@ -495,7 +604,7 @@ const ChannelsUserPage = {
 
         if (btn) {
             btn.disabled = this.selectedIds.size === 0;
-            btn.textContent = `📥 批量下载已选 (${this.selectedIds.size})`;
+            btn.textContent = `📥 加入下载队列 (${this.selectedIds.size})`;
         }
 
         if (checkAll) {
@@ -507,125 +616,49 @@ const ChannelsUserPage = {
         if (this.selectedIds.size === 0 || this.isDownloadingBatch) return;
 
         const selectedList = this.videos.filter(v => this.selectedIds.has(v.id));
-        this.isDownloadingBatch = true;
-        this.isBatchDownloadingCanceled = false;
-
-        const userQuality = document.getElementById('user-quality-select')?.value || 'default';
-
-        Modal.open({
-            title: '📥 批量下载视频作品',
-            content: `
-                <div style="background: rgba(0,0,0,0.02); padding: 12px; border-radius: 8px; margin-bottom: var(--spacing-md); text-align: left; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
-                    <div><strong>创作者: </strong> <span style="color: var(--primary); font-weight: 600;">${this.esc(this.authorInfo ? this.authorInfo.nickname : '')}</span></div>
-                    <div style="display: flex; align-items: center; gap: 6px;">
-                        <span style="font-size: 0.85rem; color: var(--text-secondary);">下载画质:</span>
-                        <select id="batch-quality-select" class="form-select" style="font-size: 0.85rem; padding: 4px 8px; border-radius: 6px; background: var(--bg-input); border: 1px solid var(--border-color); color: var(--text-primary); width: 180px;">
-                            <option value="raw" ${userQuality === 'raw' ? 'selected' : ''}>原始视频 (最高画质)</option>
-                            <option value="h265" ${userQuality === 'h265' ? 'selected' : ''}>H265 (HEVC) 极高画质</option>
-                            <option value="h264" ${userQuality === 'h264' ? 'selected' : ''}>H264 (AVC) 标准兼容</option>
-                            <option value="default" ${userQuality === 'default' ? 'selected' : ''}>默认画质</option>
-                        </select>
-                    </div>
-                </div>
-                <div style="background: #eee; border-radius: 8px; height: 16px; overflow: hidden; margin-bottom: 12px; position: relative;">
-                    <div id="batch-progress-bar" style="background: var(--primary); height: 100%; width: 0%; transition: width 0.3s; border-radius: 8px;"></div>
-                </div>
-                <div style="display: flex; justify-content: space-between; font-size: 0.9rem; margin-bottom: var(--spacing-md);">
-                    <span id="batch-progress-text" style="font-weight: 500; color: var(--text-primary);">正在准备下载队列...</span>
-                    <span id="batch-progress-percent" style="font-weight: 600; color: var(--primary);">0%</span>
-                </div>
-                <div id="batch-download-logs" style="background: #1e1e1e; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; height: 200px; overflow-y: auto; padding: 12px; font-family: monospace; font-size: 0.8rem; line-height: 1.6; text-align: left; color: #a9b7c6; scrollbar-width: thin;">
-                    [SYSTEM] 队列初始化成功，共 ${selectedList.length} 个任务待处理。
-                </div>
-            `,
-            footer: `
-                <button class="btn btn-secondary" id="btn-batch-close" onclick="Modal.close()" style="display: none; font-weight: 500;">完成并关闭</button>
-                <button class="btn btn-secondary" id="btn-batch-cancel" onclick="ChannelsUserPage.cancelBatchDownloading()" style="background: #ff3b30; color: white; border-color: rgba(255,59,48,0.2); font-weight: 500;">终止下载</button>
-            `,
-            onClose: () => {
-                this.isDownloadingBatch = false;
-                this.loadHistory().then(() => this.renderVideos());
-            }
-        });
-
-        const progressBar = document.getElementById('batch-progress-bar');
-        const progressText = document.getElementById('batch-progress-text');
-        const progressPercent = document.getElementById('batch-progress-percent');
-        const logsDiv = document.getElementById('batch-download-logs');
-        const cancelBtn = document.getElementById('btn-batch-cancel');
-        const closeBtn = document.getElementById('btn-batch-close');
-
-        const appendLog = (msg) => {
-            if (logsDiv) {
-                const p = document.createElement('div');
-                p.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
-                logsDiv.appendChild(p);
-                logsDiv.scrollTop = logsDiv.scrollHeight;
-            }
-        };
-
-        let completed = 0;
-        let failed = 0;
+        const chosenQuality = document.getElementById('user-quality-select')?.value || 'default';
+        const forceRedownload = document.getElementById('user-force-redownload')?.checked === true;
         await LinkWorkspace.preferenceWrite;
         const useFolders = LinkWorkspace.savedPreferences?.media_use_folders === true;
+        const authorName = this.authorInfo ? (this.authorInfo.nickname || this.authorInfo.username || '') : '';
 
-        for (let i = 0; i < selectedList.length; i++) {
-            if (this.isBatchDownloadingCanceled) {
-                appendLog('⚠️ 下载已由用户手动终止。');
-                break;
-            }
+        const items = selectedList.map(video => ({
+            work_id: video.id || '',
+            url: video.video_url || video.video_url_h265 || video.video_url_h264 || '',
+            video_url: video.video_url || '',
+            video_url_h264: video.video_url_h264 || '',
+            video_url_h265: video.video_url_h265 || '',
+            description: video.description || '',
+            createtime: String(video.createtime || ''),
+            decrypt_key: video.decode_key || '',
+            author: authorName,
+            type: video.media_type === 'picture' ? 'picture' : '',
+            files: video.media_type === 'picture' ? (video.files || []) : undefined,
+            bgm_url: video.bgm_url || '',
+            cover_url: video.cover_url || '',
+            duration: Number(video.duration_ms || 0),
+            resolution: video.resolution || '',
+            quality: chosenQuality,
+            use_folders: useFolders,
+            force: forceRedownload,
+        }));
 
-            const video = selectedList[i];
-            const currentIndex = i + 1;
-            const progressVal = Math.round((i / selectedList.length) * 100);
-
-            if (progressBar) progressBar.style.width = `${progressVal}%`;
-            if (progressPercent) progressPercent.textContent = `${progressVal}%`;
-            if (progressText) progressText.textContent = `正在下载第 ${currentIndex}/${selectedList.length} 个视频...`;
-
-            const qualitySelect = document.getElementById('batch-quality-select');
-            const chosenQuality = qualitySelect ? qualitySelect.value : 'default';
-            let downloadUrl = video.video_url;
-
-            if (chosenQuality === 'raw') {
-                downloadUrl = this.getRawVideoUrl(video.video_url || video.video_url_h265 || video.video_url_h264);
-            } else if (chosenQuality === 'h265') {
-                downloadUrl = video.video_url_h265 || video.video_url_h264 || video.video_url;
-            } else if (chosenQuality === 'h264') {
-                downloadUrl = video.video_url_h264 || video.video_url_h265 || video.video_url;
-            } else {
-                downloadUrl = video.video_url || video.video_url_h264 || video.video_url_h265;
-            }
-
-            appendLog(`⬇️ (${currentIndex}/${selectedList.length}) 正在下载: ${video.description || '无描述'}`);
-
-            try {
-                await API.channels.download(downloadUrl, video.description, video.createtime, video.decode_key, {author:this.authorInfo?.nickname||'',work_id:video.id||'',use_folders:useFolders});
-                completed++;
-                appendLog(`✅ (${currentIndex}/${selectedList.length}) 成功！视频已保存并自动解密。`);
-            } catch (err) {
-                failed++;
-                appendLog(`❌ (${currentIndex}/${selectedList.length}) 失败！错误信息: ${err.message || err}`);
-            }
+        try {
+            const res = await API.channels.enqueueQueue(items, forceRedownload);
+            Toast.success(`已加入后台并发队列：新增 ${res.added || 0} 个任务（跳过重复 ${res.dedup_skipped || 0} 个）`);
+            this.selectedIds.clear();
+            this.renderVideos();
+            Modal.open({
+                title: '📥 任务已入后台下载队列',
+                content: `<p style="color:var(--text-secondary);line-height:1.6;">已将 <strong>${res.added || 0}</strong> 个作品加入持久化下载队列（支持断点续传、暂停恢复与失败自动重试），切换页面不会中断下载。</p>`,
+                footer: `
+                    <button class="btn btn-secondary" onclick="Modal.close()">留在当前页</button>
+                    <button class="btn btn-primary" onclick="Modal.close(); Router.navigate('channels_hub?tab=queue')">前往查看队列进度 ➔</button>
+                `,
+            });
+        } catch (err) {
+            Toast.error('加入队列失败: ' + err.message);
         }
-
-        const finalPercent = 100;
-        if (progressBar) progressBar.style.width = '100%';
-        if (progressPercent) progressPercent.textContent = '100%';
-        
-        if (this.isBatchDownloadingCanceled) {
-            if (progressText) progressText.textContent = `下载已终止。成功: ${completed}，失败: ${failed}，未处理: ${selectedList.length - completed - failed}`;
-            appendLog(`🛑 批量操作终止。成功: ${completed} 个，失败: ${failed} 个。`);
-        } else {
-            if (progressText) progressText.textContent = `批量下载完成！成功: ${completed}，失败: ${failed}`;
-            appendLog(`🎉 批量下载操作全部处理完成！成功: ${completed} 个，失败: ${failed} 个。`);
-        }
-
-        if (cancelBtn) cancelBtn.style.display = 'none';
-        if (closeBtn) closeBtn.style.display = 'inline-block';
-
-        this.selectedIds.clear();
-        this.isDownloadingBatch = false;
     },
 
     cancelBatchDownloading() {
@@ -644,6 +677,46 @@ const ChannelsUserPage = {
         const h265Url = video.video_url_h265 || "";
         const h264Url = video.video_url_h264 || "";
         const defaultUrl = video.video_url || "";
+        const hasVideoUrl = Boolean(rawUrl || h265Url || h264Url || defaultUrl);
+        const hasPictureFiles = Array.isArray(video.files) && video.files.length > 0;
+
+        if (video.media_type === 'picture' || (!hasVideoUrl && hasPictureFiles)) {
+            if (!hasPictureFiles) {
+                Toast.warning('该图文作品暂无可下载图片资源');
+                return;
+            }
+            if (typeof LinkWorkspace !== 'undefined' && LinkWorkspace.preferenceWrite) {
+                await LinkWorkspace.preferenceWrite;
+            }
+            const useFolders = typeof LinkWorkspace !== 'undefined' && LinkWorkspace.savedPreferences?.media_use_folders === true;
+            const authorName = this.authorInfo ? (this.authorInfo.nickname || this.authorInfo.username || '') : '';
+            const payload = {
+                work_id: video.id || '',
+                type: 'picture',
+                files: video.files || [],
+                bgm_url: video.bgm_url || '',
+                description: video.description || '',
+                createtime: String(video.createtime || ''),
+                author: authorName,
+                cover_url: video.cover_url || '',
+                use_folders: useFolders,
+                force: false,
+            };
+            try {
+                const res = await API.channels.enqueueQueue([payload], false);
+                Toast.success(`图文已加入后台队列（新增 ${res.added || 0}，去重跳过 ${res.dedup_skipped || 0}）`);
+                await this.loadHistory();
+                this.renderVideos();
+            } catch (err) {
+                Toast.error('加入图文下载队列失败: ' + err.message);
+            }
+            return;
+        }
+
+        if (!hasVideoUrl) {
+            Toast.warning('该作品暂无可下载链接');
+            return;
+        }
 
         Modal.open({
             title: '📥 选择下载画质',
@@ -716,11 +789,18 @@ const ChannelsUserPage = {
         const video = this.videos.find(v => v.id === videoId);
         if (!video) return;
 
-        let downloadUrl = video.video_url || video.video_url_h264 || video.video_url_h265;
+        let downloadUrl = video.video_url || video.video_url_h264 || video.video_url_h265 || '';
+        if (video.media_type === 'picture' || !downloadUrl) {
+            downloadUrl = (Array.isArray(video.files) && video.files.length ? video.files.join('\n') : '') || video.cover_url || '';
+        }
+        if (!downloadUrl) {
+            Toast.warning('暂无可复制的作品链接');
+            return;
+        }
 
         try {
             await navigator.clipboard.writeText(downloadUrl);
-            Toast.success('视频直链已成功复制到剪贴板！');
+            Toast.success(video.media_type === 'picture' ? '图片直链已复制到剪贴板！' : '视频直链已成功复制到剪贴板！');
         } catch (e) {
             Toast.warning('复制链接失败，请手动选择复制');
         }

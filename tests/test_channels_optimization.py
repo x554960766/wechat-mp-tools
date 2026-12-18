@@ -3,6 +3,7 @@
 微信视频号优化专项测试（涵盖 Bundle Hook、LiteApp、并发安全、CDN IPv4 回退、解析容错与前端 JS 逻辑）
 """
 
+import json
 import os
 import shutil
 import struct
@@ -1273,6 +1274,760 @@ class TestWindowsCertInstallAndProxyGuidance(unittest.TestCase):
             self.assertIn("User interaction is not allowed", err)
             self.assertIn("User canceled.", err)
             self.assertIn("ca.crt", err)
+
+
+class TestLiteAppEngineConfigAndProxyRecovery(unittest.TestCase):
+    def setUp(self):
+        from backend import channels
+        self.channels = channels
+        self.app = Flask(__name__)
+        self.app.register_blueprint(channels.channels_bp)
+        self.client = self.app.test_client()
+
+    @staticmethod
+    def _write_engine_config(root: Path, ver: str, payload: dict) -> Path:
+        cfg_path = (
+            root
+            / "users"
+            / "userhash1"
+            / "xworker"
+            / "liteapp"
+            / "local"
+            / "packages"
+            / "ilinkres_uzhblidb"
+            / "engineConfig"
+            / ver
+            / "dist"
+            / "engineConfig.json"
+        )
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return cfg_path
+
+    def test_numeric_version_selection_patch_and_restore(self):
+        ch = self.channels
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            radium_root = td_path / "radium"
+            data_dir = td_path / "app_data"
+            data_dir.mkdir(parents=True)
+
+            # Version "8" must NOT beat "18" lexicographically
+            cfg_8 = self._write_engine_config(
+                radium_root, "8", {"featureSwitch": {"handleFinder": True, "otherKey": "keep8"}}
+            )
+            cfg_10 = self._write_engine_config(
+                radium_root, "10", {"featureSwitch": {"handleFinder": True}}
+            )
+            cfg_18 = self._write_engine_config(
+                radium_root,
+                "18",
+                {
+                    "featureSwitch": {"handleFinder": True, "handleFinderLive": True, "keepFlag": 123},
+                    "extraSection": {"a": 1},
+                },
+            )
+            orig_18_text = cfg_18.read_text(encoding="utf-8")
+
+            with mock.patch.object(ch, "DATA_DIR", data_dir), \
+                 mock.patch.object(ch, "detect_wechat_version", return_value="4.2.0.53"):
+                # 1. Inspect when WeChat is running -> enabled
+                with mock.patch.object(ch, "is_wechat_running", return_value=True):
+                    info = ch.inspect_channels_liteapp_config([radium_root])
+                    self.assertEqual(info["status"], "enabled")
+                    self.assertEqual(len(info["active_files"]), 1)
+                    self.assertEqual(info["active_files"][0]["version"], "18")
+                    self.assertEqual(info["active_files"][0]["path"], str(cfg_18))
+                    self.assertTrue(info["active_files"][0]["handle_finder"])
+
+                    # Patch deferred when WeChat is running, file untouched
+                    def_res = ch.patch_channels_liteapp_config([radium_root], only_if_enabled=False)
+                    self.assertEqual(def_res["status"], "deferred")
+                    self.assertEqual(def_res["patched"], 0)
+                    self.assertEqual(cfg_18.read_text(encoding="utf-8"), orig_18_text)
+
+                # 2. Patch when idle -> updates only version 18, stores backup in DATA_DIR
+                with mock.patch.object(ch, "is_wechat_running", return_value=False):
+                    patch_res = ch.patch_channels_liteapp_config([radium_root], only_if_enabled=False)
+                    self.assertEqual(patch_res["status"], "patched")
+                    self.assertEqual(patch_res["patched"], 1)
+                    self.assertTrue(patch_res["has_backup"])
+
+                    updated = json.loads(cfg_18.read_text(encoding="utf-8"))
+                    self.assertFalse(updated["featureSwitch"]["handleFinder"])
+                    self.assertFalse(updated["featureSwitch"]["handleFinderLive"])
+                    self.assertEqual(updated["featureSwitch"]["keepFlag"], 123)
+                    self.assertEqual(updated["extraSection"], {"a": 1})
+                    # Older version 8 untouched, and no .bak dropped inside dist/
+                    self.assertTrue(json.loads(cfg_8.read_text(encoding="utf-8"))["featureSwitch"]["handleFinder"])
+                    self.assertEqual([p.name for p in cfg_18.parent.iterdir()], ["engineConfig.json"])
+                    self.assertTrue(json.loads(cfg_10.read_text(encoding="utf-8"))["featureSwitch"]["handleFinder"])
+
+                    # Re-patching returns already_disabled
+                    again = ch.patch_channels_liteapp_config([radium_root], only_if_enabled=True)
+                    self.assertEqual(again["status"], "already_disabled")
+                    self.assertEqual(again["patched"], 0)
+
+                # 3. Restore deferred when running, then succeeds when idle
+                with mock.patch.object(ch, "is_wechat_running", return_value=True):
+                    res_def = ch.restore_channels_liteapp_config([radium_root])
+                    self.assertEqual(res_def["status"], "deferred")
+
+                with mock.patch.object(ch, "is_wechat_running", return_value=False):
+                    rest_res = ch.restore_channels_liteapp_config([radium_root])
+                    self.assertEqual(rest_res["status"], "restored")
+                    self.assertEqual(rest_res["restored"], 1)
+                    self.assertEqual(cfg_18.read_text(encoding="utf-8"), orig_18_text)
+                    self.assertFalse(rest_res["has_backup"])
+
+    def test_tcc_permission_error_and_flask_routes(self):
+        ch = self.channels
+        import backend.mitm_proxy as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            radium_root = td_path / "radium"
+            data_dir = td_path / "app_data"
+            data_dir.mkdir(parents=True)
+            cfg_18 = self._write_engine_config(
+                radium_root, "18", {"featureSwitch": {"handleFinder": True, "handleFinderLive": False}}
+            )
+
+            # TCC PermissionError surfaced cleanly
+            with mock.patch.object(ch, "is_wechat_running", return_value=False), \
+                 mock.patch.object(ch, "_is_real_dir", return_value=True), \
+                 mock.patch("pathlib.Path.iterdir", side_effect=PermissionError(1, "Operation not permitted")):
+                tcc_res = ch.inspect_channels_liteapp_config([radium_root])
+                self.assertEqual(tcc_res["status"], "tcc_blocked")
+
+            # Flask routes integration
+            fake_mgr = mock.MagicMock()
+            fake_mgr.running = False
+            fake_mgr.port = 5202
+            fake_mgr.last_cache_cleanup = None
+            fake_mgr.last_liteapp_config = {"status": "patched", "patched": 1}
+            fake_mgr.start.return_value = True
+
+            with mock.patch.object(ch, "DATA_DIR", data_dir), \
+                 mock.patch.object(ch, "_get_wechat_radium_roots", return_value=[radium_root]), \
+                 mock.patch.object(ch, "is_wechat_running", return_value=False), \
+                 mock.patch.object(mp.ProxyManager, "get_instance", return_value=fake_mgr), \
+                 mock.patch.object(mp, "check_cert_trusted", return_value=True):
+                r_get = self.client.get("/api/channels/liteapp-config")
+                self.assertEqual(r_get.status_code, 200)
+                self.assertEqual(r_get.get_json()["status"], "enabled")
+
+                r_status = self.client.get("/api/channels/proxy/status")
+                self.assertEqual(r_status.status_code, 200)
+                self.assertEqual(r_status.get_json()["liteapp_config"]["status"], "enabled")
+
+                r_dis = self.client.post("/api/channels/liteapp-config/disable")
+                self.assertEqual(r_dis.status_code, 200)
+                self.assertEqual(r_dis.get_json()["status"], "patched")
+                self.assertFalse(json.loads(cfg_18.read_text("utf-8"))["featureSwitch"]["handleFinder"])
+
+                r_res = self.client.post("/api/channels/liteapp-config/restore")
+                self.assertEqual(r_res.status_code, 200)
+                self.assertEqual(r_res.get_json()["status"], "restored")
+                self.assertTrue(json.loads(cfg_18.read_text("utf-8"))["featureSwitch"]["handleFinder"])
+
+                r_start = self.client.post("/api/channels/proxy/start")
+                self.assertEqual(r_start.status_code, 200)
+                self.assertEqual(r_start.get_json()["liteapp_config"]["status"], "patched")
+
+    def test_crash_safe_mac_proxy_backup_and_recovery(self):
+        import backend.mitm_proxy as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            orig_mem_backup = dict(mp._original_mac_proxy_backup)
+            mp._original_mac_proxy_backup.clear()
+
+            def fake_check_output(cmd, **kwargs):
+                if cmd[:2] == ["networksetup", "-getwebproxy"]:
+                    return "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n"
+                if cmd[:2] == ["networksetup", "-getsecurewebproxy"]:
+                    return "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n"
+                if cmd[:2] == ["networksetup", "-getautoproxyurl"]:
+                    return "URL: http://127.0.0.1:7890/pac\nEnabled: Yes\n"
+                return ""
+
+            try:
+                with mock.patch.object(mp, "DATA_DIR", data_dir), \
+                     mock.patch.object(mp.sys, "platform", "darwin"), \
+                     mock.patch.object(mp, "get_all_mac_network_services", return_value=["Wi-Fi"]), \
+                     mock.patch.object(mp, "get_active_mac_service", return_value="Wi-Fi"), \
+                     mock.patch.object(mp.subprocess, "check_output", side_effect=fake_check_output), \
+                     mock.patch.object(mp.subprocess, "run", return_value=mock.MagicMock(returncode=0)) as run_mock:
+                    mp.set_mac_proxy(True, port=5202)
+                    bkp_path = data_dir / "proxy_backup.json"
+                    self.assertTrue(bkp_path.is_file())
+                    saved = json.loads(bkp_path.read_text("utf-8"))
+                    self.assertEqual(saved["services"]["Wi-Fi"]["web"], ["127.0.0.1", "7890"])
+                    self.assertEqual(saved["services"]["Wi-Fi"]["pac"], "http://127.0.0.1:7890/pac")
+
+                    # Simulate crash: wipe in-memory backup, mark PID dead
+                    mp._original_mac_proxy_backup.clear()
+                    saved["pid"] = 999999
+                    bkp_path.write_text(json.dumps(saved), encoding="utf-8")
+
+                    # Live PID must NOT recover
+                    with mock.patch.object(mp, "_is_pid_alive", return_value=True):
+                        self.assertFalse(mp.recover_stale_system_proxy())
+                        self.assertTrue(bkp_path.is_file())
+
+                    # Dead PID must recover web, secure, and PAC URL and delete backup
+                    run_mock.reset_mock()
+                    with mock.patch.object(mp, "_is_pid_alive", return_value=False):
+                        self.assertTrue(mp.recover_stale_system_proxy())
+                    self.assertFalse(bkp_path.exists())
+                    cmds = [c[0][0] for c in run_mock.call_args_list]
+                    self.assertIn(["networksetup", "-setwebproxy", "Wi-Fi", "127.0.0.1", "7890"], cmds)
+                    self.assertIn(["networksetup", "-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "7890"], cmds)
+                    self.assertIn(["networksetup", "-setautoproxyurl", "Wi-Fi", "http://127.0.0.1:7890/pac"], cmds)
+                    self.assertIn(["networksetup", "-setautoproxystate", "Wi-Fi", "on"], cmds)
+            finally:
+                mp._original_mac_proxy_backup.clear()
+                mp._original_mac_proxy_backup.update(orig_mem_backup)
+
+    def test_macos_tcc_quick_action_routes(self):
+        ch = self.channels
+
+        with mock.patch.object(ch, "is_wechat_running", return_value=False), \
+             mock.patch.object(ch.sys, "platform", "darwin"), \
+             mock.patch.object(ch.os.path, "exists", return_value=True), \
+             mock.patch.object(ch.os, "listdir", side_effect=PermissionError(1, "Operation not permitted")):
+            r_cc = self.client.post("/api/channels/clear-cache")
+            self.assertEqual(r_cc.status_code, 400)
+            cc_data = r_cc.get_json()
+            self.assertEqual(cc_data["status"], "tcc_blocked")
+            self.assertEqual(cc_data["code"], "TCC_BLOCKED")
+            self.assertIn("radium", cc_data["radium_dir"])
+
+        expected_radium = ch.os.path.expanduser(
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium"
+        )
+        with mock.patch.object(ch.sys, "platform", "darwin"), \
+             mock.patch.object(ch.os.path, "isdir", side_effect=lambda p: p == expected_radium), \
+             mock.patch.object(ch.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout="", stderr="")) as run_mock:
+            r_open = self.client.post("/api/channels/open-radium-dir")
+            self.assertEqual(r_open.status_code, 200)
+            self.assertTrue(r_open.get_json()["success"])
+            run_mock.assert_called_once()
+            self.assertEqual(run_mock.call_args[0][0], ["open", expected_radium])
+
+        with mock.patch.object(ch.sys, "platform", "darwin"), \
+             mock.patch.object(ch.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout="", stderr="")) as run_mock:
+            r_priv = self.client.post("/api/channels/open-privacy-settings")
+            self.assertEqual(r_priv.status_code, 200)
+            self.assertTrue(r_priv.get_json()["success"])
+            self.assertEqual(
+                run_mock.call_args[0][0],
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+            )
+
+        with mock.patch.object(ch.sys, "platform", "win32"):
+            r_win = self.client.post("/api/channels/open-privacy-settings")
+            self.assertEqual(r_win.status_code, 400)
+
+
+class TestChannelsP0P1Enhancements(unittest.TestCase):
+    def setUp(self):
+        from backend import channels
+        self.channels = channels
+        self.app = Flask(__name__)
+        self.app.register_blueprint(channels.channels_bp)
+        self.client = self.app.test_client()
+
+    def test_filename_template_rendering(self):
+        ch = self.channels
+        self.assertEqual(ch.render_channels_stem("作者", "1700000000", "测试视频", template=""), "")
+        stem = ch.render_channels_stem(
+            "测试作者",
+            "1700000000",
+            "航拍城市夜景 #风景",
+            work_id="export_1234567890abcdef",
+            resolution="1920x1080",
+            duration=65000,
+            template="{date}_{author}_{title}_{resolution}_{duration}_{video_id}",
+        )
+        self.assertIn("20231115_测试作者_航拍城市夜景_风景_1920x1080_1m05s_567890abcdef", stem)
+
+        # Missing optional fields collapse cleanly without ugly double underscores
+        stem_sparse = ch.render_channels_stem(
+            "作者A", "", "简短标题", work_id="", resolution="", duration=0, template="{author}_{resolution}_{title}"
+        )
+        self.assertEqual(stem_sparse, "作者A_简短标题")
+
+    def test_stream_range_resume_retry_and_isaac64_decrypt(self):
+        import threading
+        ch = self.channels
+
+        plain = bytearray(range(256)) * 600  # 153600 bytes (> 128KB)
+        cipher = bytearray(plain)
+        key = 123456789
+        ch.decrypt_channels_data(cipher, key)  # encrypt first 128KB
+        total_len = len(cipher)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "video.mp4"
+            part = dest.with_name(dest.name + ".part")
+            calls = []
+
+            class _FakeResp:
+                def __init__(self, status_code, headers, chunks):
+                    self.status_code = status_code
+                    self.headers = headers
+                    self._chunks = chunks
+
+                def iter_content(self, chunk_size=131072):
+                    for c in self._chunks:
+                        yield c
+
+                def close(self):
+                    pass
+
+            # Simulate 1) pause mid-download preserving .part, 2) transient ConnectionError, 3) 206 Range resume
+            pause_ev = threading.Event()
+            call_idx = {"n": 0}
+
+            def fake_open_cdn(url, headers=None, stream=True, timeout=60, extra_headers=None):
+                calls.append(extra_headers or {})
+                idx = call_idx["n"]
+                call_idx["n"] += 1
+                if idx == 0:
+                    def gen_pause():
+                        yield bytes(cipher[:4096])
+                        pause_ev.set()
+                        yield bytes(cipher[4096:8192])
+                    return None, _FakeResp(200, {"content-length": str(total_len)}, gen_pause())
+                if idx == 1:
+                    raise requests.exceptions.ConnectionError("transient drop")
+                rng = (extra_headers or {}).get("Range", "")
+                offset = int(rng.split("=")[1].rstrip("-")) if rng.startswith("bytes=") else 0
+                return None, _FakeResp(
+                    206 if offset else 200,
+                    {"content-range": f"bytes {offset}-{total_len - 1}/{total_len}", "content-length": str(total_len - offset)},
+                    [bytes(cipher[offset : offset + 65536]), bytes(cipher[offset + 65536 :])],
+                )
+
+            with mock.patch.object(ch, "open_cdn_response", side_effect=fake_open_cdn), \
+                 mock.patch.object(ch.time, "sleep"):
+                with self.assertRaises(ch._DownloadPaused):
+                    ch._stream_to_file_atomic("https://cdn.example/v.mp4", dest, decrypt_key=key, pause_event=pause_ev)
+                self.assertTrue(part.exists())
+                self.assertEqual(part.stat().st_size, 4096)
+
+                pause_ev.clear()
+                ch._stream_to_file_atomic("https://cdn.example/v.mp4", dest, decrypt_key=key, pause_event=pause_ev, max_retries=2)
+
+            self.assertTrue(dest.exists())
+            self.assertFalse(part.exists())
+            self.assertEqual(dest.read_bytes(), bytes(plain))
+            self.assertEqual(calls[-1].get("Range"), "bytes=4096-")
+
+    def test_persistent_queue_lifecycle_and_crash_recovery(self):
+        from backend.channels_queue import ChannelsDownloadQueue
+        ch = self.channels
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            q_file = td_path / "channels_queue.json"
+            # Pre-seed crash state ("downloading") -> must recover to "pending"
+            q_file.write_text(
+                json.dumps({
+                    "paused_all": False,
+                    "tasks": [{"id": "crashed_1", "work_id": "w_crash", "url": "https://cdn/c.mp4", "title": "恢复任务", "status": "downloading"}],
+                }),
+                encoding="utf-8",
+            )
+            q = ChannelsDownloadQueue(queue_file=q_file, autostart=False)
+            try:
+                state = q.list_state()
+                self.assertEqual(state["tasks"][0]["status"], "pending")
+
+                # Dedup on enqueue
+                enq1 = q.enqueue([
+                    {"work_id": "w1", "url": "https://cdn/1.mp4?X-snsvideoflag=xwt", "title": "视频1", "quality": "raw"},
+                    {"work_id": "w1", "url": "https://cdn/1.mp4", "title": "重复视频1"},
+                ])
+                self.assertEqual(enq1["added"], 1)
+                self.assertEqual(enq1["dedup_skipped"], 1)
+                tid = enq1["task_ids"][0]
+                t_obj = [t for t in q.list_state()["tasks"] if t["id"] == tid][0]
+                self.assertNotIn("X-snsvideoflag", t_obj["url"])
+
+                # Pause & resume
+                self.assertTrue(q.pause_task(tid))
+                self.assertEqual([t for t in q.list_state()["tasks"] if t["id"] == tid][0]["status"], "paused")
+                self.assertTrue(q.resume_task(tid))
+
+                # Mark failed & export failed & retry all
+                with q.lock:
+                    q._find_task_locked(tid)["status"] = "failed"
+                    q._find_task_locked(tid)["error"] = "timeout"
+                    q._save_locked()
+                failed_list = q.export_failed()
+                self.assertEqual(len(failed_list), 1)
+                self.assertEqual(failed_list[0]["id"], "w1")
+                self.assertEqual(q.retry_all_failed()["retried"], 1)
+
+                # Clear finished & completed filter includes skipped
+                enq2 = q.enqueue([{"work_id": "w_skip", "url": "https://cdn/skip.mp4", "title": "跳过任务"}])
+                skip_id = enq2["task_ids"][0]
+                with q.lock:
+                    q._find_task_locked(tid)["status"] = "completed"
+                    q._find_task_locked(skip_id)["status"] = "skipped"
+                    q._save_locked()
+                comp_ids = {t["id"] for t in q.list_state("completed")["tasks"]}
+                self.assertIn(tid, comp_ids)
+                self.assertIn(skip_id, comp_ids)
+                self.assertEqual(q.clear_finished()["removed"], 2)
+            finally:
+                q.stop()
+
+    def test_browse_collections_heartbeat_export_batch_and_picture_sync(self):
+        ch = self.channels
+        from backend.mitm_proxy import save_synced_feeds
+        from backend.channels_queue import ChannelsDownloadQueue
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            feeds_file = td_path / "feeds.json"
+            favs_file = td_path / "favs.json"
+            browse_file = td_path / "browse.json"
+            col_file = td_path / "collections.json"
+            hb_file = td_path / "heartbeat.json"
+            hist_file = td_path / "history.json"
+            q_file = td_path / "queue.json"
+
+            q_inst = ChannelsDownloadQueue(queue_file=q_file, autostart=False)
+            try:
+                with mock.patch.object(ch, "DATA_DIR", td_path), \
+                     mock.patch.object(ch, "CHANNELS_FEEDS_FILE", feeds_file), \
+                     mock.patch.object(ch, "CHANNELS_FAVORITES_FILE", favs_file), \
+                     mock.patch.object(ch, "CHANNELS_BROWSE_FILE", browse_file), \
+                     mock.patch.object(ch, "CHANNELS_COLLECTIONS_FILE", col_file), \
+                     mock.patch.object(ch, "CHANNELS_HEARTBEAT_FILE", hb_file), \
+                     mock.patch.object(ch, "CHANNELS_HISTORY_FILE", hist_file), \
+                     mock.patch("backend.channels_queue.get_channels_queue", return_value=q_inst):
+
+                    # 1. save_synced_feeds preserves both video (with rich metadata) AND picture (mediaType=2)
+                    sample_feeds = [
+                        {
+                            "id": "vid_1",
+                            "createtime": 1700000100,
+                            "likeCount": 88,
+                            "contact": {"username": "u_rich@finder", "nickname": "富媒体作者", "headUrl": "https://h"},
+                            "objectDesc": {
+                                "mediaType": 4,
+                                "description": "带分辨率和时长视频",
+                                "location": {"poiName": "深圳"},
+                                "media": [{"url": "https://cdn/v1", "urlToken": "?tk=1", "coverUrl": "https://c1", "decodeKey": "99", "videoPlayLen": 45000, "width": 1080, "height": 1920, "spec": []}],
+                            },
+                        },
+                        {
+                            "id": "pic_1",
+                            "createtime": 1700000200,
+                            "contact": {"username": "u_rich@finder", "nickname": "富媒体作者", "headUrl": "https://h"},
+                            "objectDesc": {
+                                "mediaType": 2,
+                                "description": "图文测试贴",
+                                "musicInfo": {"musicPlayUrl": "https://cdn/bgm.mp3"},
+                                "media": [{"url": "https://cdn/img1.jpg", "urlToken": "?a=1", "coverUrl": "https://cdn/img1.jpg"}],
+                            },
+                        },
+                    ]
+                    save_synced_feeds("u_rich@finder", sample_feeds)
+                    saved_author = json.loads(feeds_file.read_text("utf-8"))["u_rich@finder"]
+                    self.assertEqual(len(saved_author), 2)
+                    vid_rec = next(x for x in saved_author if x["id"] == "vid_1")
+                    pic_rec = next(x for x in saved_author if x["id"] == "pic_1")
+                    self.assertEqual(vid_rec["resolution"], "1080x1920")
+                    self.assertEqual(vid_rec["duration_ms"], 45000)
+                    self.assertEqual(vid_rec["location"], "深圳")
+                    self.assertEqual(pic_rec["media_type"], "picture")
+                    self.assertEqual(pic_rec["bgm_url"], "https://cdn/bgm.mp3")
+
+                    # 2. Browse pool CRUD
+                    r_br1 = self.client.post("/api/channels/browse-history", json=sample_feeds[0])
+                    self.assertEqual(r_br1.status_code, 200)
+                    r_br2 = self.client.post("/api/channels/browse-history", json=sample_feeds[0])
+                    self.assertEqual(r_br2.status_code, 200)
+                    br_get = self.client.get("/api/channels/browse-history?q=分辨率").get_json()
+                    self.assertEqual(len(br_get["items"]), 1)
+                    self.assertEqual(br_get["items"][0]["seen_count"], 2)
+
+                    # 3. Collections sync & query
+                    r_col = self.client.post("/api/channels/collections/sync", json={"bucket": "liked", "feeds": sample_feeds})
+                    self.assertEqual(r_col.status_code, 200)
+                    self.assertEqual(r_col.get_json()["counts"]["liked"], 2)
+                    g_col = self.client.get("/api/channels/collections?bucket=liked&media_type=picture").get_json()
+                    self.assertEqual(len(g_col["items"]), 1)
+
+                    # 4. Heartbeat & Diagnostics
+                    r_hb = self.client.post("/api/channels/heartbeat", json={"mode": "liteapp", "page": "/home", "api_ready": True, "ready_apis": 14})
+                    self.assertEqual(r_hb.status_code, 200)
+                    diag = self.client.get("/api/channels/diagnostics").get_json()
+                    self.assertTrue(diag["heartbeat"]["connected"])
+                    self.assertEqual(diag["heartbeat"]["mode"], "liteapp")
+
+                    # 5. Multi-format Export (CSV with BOM, JSON, TXT, MD)
+                    r_csv = self.client.post("/api/channels/export", json={"scope": "author", "username": "u_rich@finder", "format": "csv"})
+                    self.assertEqual(r_csv.status_code, 200)
+                    self.assertTrue(r_csv.data.startswith(b"\xef\xbb\xbf"))
+                    self.assertIn("带分辨率和时长视频", r_csv.data.decode("utf-8"))
+
+                    r_md = self.client.post("/api/channels/export", json={"scope": "collections", "bucket": "liked", "format": "md"})
+                    self.assertEqual(r_md.status_code, 200)
+                    self.assertIn("图文测试贴", r_md.data.decode("utf-8"))
+
+                    # 6. Batch Parse (JSON import + share links)
+                    r_bp_json = self.client.post(
+                        "/api/channels/batch-parse",
+                        json={"items": {"videos": [{"id": "j1", "url": "https://cdn/j1.mp4", "title": "JSON导入", "author": "作者J", "key": "77"}]}},
+                    )
+                    self.assertEqual(r_bp_json.status_code, 200)
+                    self.assertEqual(r_bp_json.get_json()["ok_count"], 1)
+                    self.assertEqual(r_bp_json.get_json()["results"][0]["item"]["author"], "作者J")
+
+                    fake_profile = {"data": {"feedInfo": {"id": "s1", "description": "短链视频", "videoUrl": "https://cdn/s1.mp4", "createtime": 1700000000}, "authorInfo": {"nickname": "短链作者"}}}
+                    with mock.patch.object(ch, "_resolve_channels_share_profile", return_value=(fake_profile, None)):
+                        r_bp_link = self.client.post(
+                            "/api/channels/batch-parse",
+                            json={"text": "快看 https://weixin.qq.com/sph/Abc123 和这个"},
+                        )
+                        self.assertEqual(r_bp_link.status_code, 200)
+                        self.assertEqual(r_bp_link.get_json()["ok_count"], 1)
+                        self.assertEqual(r_bp_link.get_json()["results"][0]["item"]["work_id"], "s1")
+            finally:
+                q_inst.stop()
+
+    def test_node_profile_and_automation_p0_p1_hooks(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node 未安装")
+
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+function makeNode(tag, cls = "", id = "") {
+  const children = [];
+  let _html = "";
+  const node = {
+    tagName: tag.toUpperCase(),
+    className: cls,
+    id,
+    nodeType: 1,
+    children,
+    style: {},
+    dataset: {},
+    innerText: "",
+    title: "",
+    value: "default",
+    disabled: false,
+    checked: false,
+    onclick: null,
+    onchange: null,
+    parentElement: null,
+    parentNode: null,
+    get innerHTML() { return _html; },
+    set innerHTML(v) {
+      _html = String(v || "");
+      children.length = 0;
+      const idMatches = _html.matchAll(/id=["']([^"']+)["']/g);
+      for (const m of idMatches) {
+        const ch = makeNode("div", "", m[1]);
+        ch.parentElement = this;
+        ch.parentNode = this;
+        children.push(ch);
+      }
+      const idxMatches = _html.matchAll(/data-idx=["'](\d+)["']/g);
+      for (const m of idxMatches) {
+        const row = makeNode("div", "", "");
+        row.dataset.idx = m[1];
+        const cb = makeNode("input", "", "");
+        cb.type = "checkbox";
+        cb.checked = _html.includes("checked");
+        row.appendChild(cb);
+        children.push(row);
+      }
+    },
+    appendChild(ch) { ch.parentElement = this; ch.parentNode = this; children.push(ch); return ch; },
+    removeChild(ch) { const i = children.indexOf(ch); if (i !== -1) children.splice(i, 1); ch.parentElement = null; ch.parentNode = null; return ch; },
+    contains(t) { return this === t || children.some(c => c.contains && c.contains(t)); },
+    insertAdjacentHTML() {},
+    addEventListener() {},
+    setAttribute(k, v) { if (k === "id") this.id = v; },
+    closest(sel) { let c = this; while (c) { if (c.matches && c.matches(sel)) return c; c = c.parentElement; } return null; },
+    matches(sel) {
+      if (sel.startsWith("#")) return this.id === sel.slice(1);
+      if (sel === "[data-idx]") return this.dataset && this.dataset.idx !== undefined;
+      if (sel === '[class*="opr-area"]') return String(this.className || "").includes("opr-area");
+      const cls = String(this.className || "").split(/\s+/).filter(Boolean);
+      return sel.split(",").some(p => {
+        const req = p.trim().split(/\s+/).pop().split(".").filter(Boolean);
+        return req.length > 0 && req.every(x => cls.includes(x));
+      });
+    },
+    querySelector(sel) {
+      for (const ch of children) {
+        if (ch.matches && ch.matches(sel)) return ch;
+        const deep = ch.querySelector && ch.querySelector(sel);
+        if (deep) return deep;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      for (const ch of children) {
+        if (ch.matches && ch.matches(sel)) out.push(ch);
+        if (ch.querySelectorAll) out.push(...ch.querySelectorAll(sel));
+      }
+      return out;
+    },
+  };
+  return node;
+}
+
+const requests = [];
+const fetchCalls = [];
+class FakeXHR {
+  open(m, u) { this.method = m; this.url = u; }
+  setRequestHeader() {}
+  send(body) {
+    const parsed = body ? JSON.parse(body) : null;
+    requests.push({ method: this.method, url: this.url, body: parsed });
+    if (this.url.endsWith("/__wx_channels_api/downloaded-ids")) {
+      this.status = 200;
+      this.responseText = JSON.stringify({ ids: ["f_done"], by_id: { f_done: "/tmp/done.mp4" } });
+    } else if (this.url.endsWith("/__wx_channels_api/queue-enqueue")) {
+      this.status = 200;
+      this.responseText = JSON.stringify({ code: 0, success: true, added: parsed.items.length, dedup_skipped: 0 });
+    } else {
+      this.status = 200;
+      this.responseText = JSON.stringify({ code: 0, success: true, data: {} });
+    }
+    this.onload && this.onload();
+  }
+}
+
+const feedDone = {
+  id: "f_done",
+  createtime: 1700000001,
+  contact: { username: "auth1", nickname: "作者1", headUrl: "https://h" },
+  objectDesc: { mediaType: 4, description: "已下载视频", media: [{ url: "https://cdn/done", urlToken: "?t=1", coverUrl: "https://c", decodeKey: "11", videoPlayLen: 15000, width: 720, height: 1280, spec: [] }] },
+};
+const feedNew = {
+  id: "f_new",
+  createtime: 1700000002,
+  contact: { username: "auth1", nickname: "作者1", headUrl: "https://h" },
+  objectDesc: { mediaType: 4, description: "新视频", media: [{ url: "https://cdn/new", urlToken: "?t=2", coverUrl: "https://c", decodeKey: "22", videoPlayLen: 30000, width: 1080, height: 1920, spec: [] }] },
+};
+const feedLiked = { ...feedNew, id: "f_liked" };
+const feedHist = { ...feedNew, id: "f_hist" };
+
+const bodyEl = makeNode("body");
+const appEl = makeNode("div", "", "app");
+const oprEl = makeNode("div", "opr-area");
+appEl.appendChild(oprEl);
+bodyEl.appendChild(appEl);
+
+const ctx = {
+  window: {
+    location: { origin: "https://channels.weixin.qq.com", pathname: "/web/pages/profile", href: "https://channels.weixin.qq.com/web/pages/profile?username=auth1" },
+    addEventListener() {},
+    __wx_channels_api_base__: "https://channels.weixin.qq.com",
+  },
+  document: {
+    hidden: false,
+    readyState: "complete",
+    head: makeNode("head"),
+    body: bodyEl,
+    documentElement: bodyEl,
+    addEventListener() {},
+    createElement(t) { return makeNode(t); },
+    getElementById(id) { return bodyEl.querySelector("#" + id); },
+    querySelector(s) { return bodyEl.querySelector(s); },
+    querySelectorAll(s) { return bodyEl.querySelectorAll(s); },
+  },
+  XMLHttpRequest: FakeXHR,
+  fetch: (u, opt) => { fetchCalls.push({ url: u, body: opt && opt.body ? JSON.parse(opt.body) : null }); return Promise.resolve({ ok: true }); },
+  MutationObserver: class { observe() {} disconnect() {} },
+  URL,
+  URLSearchParams,
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  weui: { topTips() {}, toast() {} },
+  WUI: {
+    DropdownMenu: () => ({ show() {}, hide() {}, ui: { $trigger: { onMouseEnter() {}, onMouseLeave() {} } } }),
+    Menu: Object.assign(() => ({ setChildren() {} }), { setTemplate() {} }),
+    MenuItem: Object.assign(() => ({}), { setTemplate() {}, setIndicatorTemplate() {} }),
+  },
+};
+ctx.location = ctx.window.location;
+ctx.window.document = ctx.document;
+ctx.globalThis = ctx;
+
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/lib/mitt.umd.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/eventbus.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/utils.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/components.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/profile.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("injection_scripts/src/automation.js", "utf8"), ctx);
+
+ctx.WXE.emit(ctx.WXE.Events.APILoaded, {
+  a: {
+    finderGetCommentDetail: async () => ({}),
+    finderUserPage: async () => ({ errCode: 0, data: { object: [feedDone, feedNew], lastBuffer: "" } }),
+  },
+  b: {
+    finderGetFollowList: async () => ({ errCode: 0, data: { contactList: [], continueFlag: 0 } }),
+    finderGetInteractionedFeedList: async (p) => ({ errCode: 0, data: { object: [feedLiked], continueFlag: 0, lastBuffer: "" } }),
+    finderGetPlayHistory: async () => ({ errCode: 0, data: { object: [feedHist], continueFlag: 0, lastBuffer: "" } }),
+  },
+});
+ctx.WXE.emit(ctx.WXE.Events.Init, { mainFinderUsername: "me", nickname: "测试号" });
+
+(async () => {
+  await new Promise(r => setTimeout(r, 180));
+  // Heartbeat fired
+  assert.ok(fetchCalls.some(c => c.url.endsWith("/__wx_channels_api/heartbeat") && c.body.api_ready === true));
+
+  // Open batch panel -> enqueue submits full metadata to queue-enqueue
+  const batchBtn = ctx.document.getElementById("wx-batch-download-btn");
+  assert.ok(batchBtn);
+  batchBtn.onclick();
+  await new Promise(r => setTimeout(r, 120));
+  const confirmBtn = ctx.document.getElementById("wx-dl-confirm");
+  assert.ok(confirmBtn);
+  await confirmBtn.onclick();
+  const enqReq = requests.find(r => r.url.endsWith("/__wx_channels_api/queue-enqueue"));
+  assert.ok(enqReq && enqReq.body.items.length >= 1, "must submit to queue-enqueue");
+  assert.strictEqual(enqReq.body.items[0].author, "作者1");
+  assert.strictEqual(enqReq.body.items[0].work_id, "f_new");
+
+  // Automation liked & history buttons
+  const likedBtn = ctx.document.getElementById("wx-harvest-liked");
+  assert.ok(likedBtn);
+  await likedBtn.onclick();
+  await new Promise(r => setTimeout(r, 80));
+  const colReq = requests.find(r => r.url.endsWith("/__wx_channels_api/collections-sync") && r.body.bucket === "liked");
+  assert.ok(colReq && colReq.body.feeds[0].id === "f_liked");
+
+  console.log("NODE_P0_P1_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run([node, "-e", harness], cwd=str(PROJECT_ROOT), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("NODE_P0_P1_OK", res.stdout)
 
 
 if __name__ == "__main__":

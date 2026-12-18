@@ -4,6 +4,7 @@
 const Modal = {
     overlay: null,
     dialog: null,
+    _closeTimer: null,
 
     init() {
         this.overlay = document.getElementById('modal-overlay');
@@ -26,6 +27,11 @@ const Modal = {
 
     open(options = {}) {
         if (!this.overlay) this.init();
+        if (this._closeTimer) {
+            clearTimeout(this._closeTimer);
+            this._closeTimer = null;
+        }
+        this.overlay.classList.remove('closing');
 
         const { title = '', content = '', footer = '', onClose = null, preventClose = false, theme = '' } = options;
         this.preventClose = preventClose;
@@ -46,7 +52,9 @@ const Modal = {
         `;
 
         this._onClose = onClose;
-        this.overlay.classList.add('active');
+        if (!this.overlay.classList.contains('active')) {
+            this.overlay.classList.add('active');
+        }
         if (options.onOpen) {
             options.onOpen();
         }
@@ -54,11 +62,20 @@ const Modal = {
 
     close(isConfirmed = false) {
         if (!this.overlay) return;
-        this.overlay.classList.remove('active');
-        this.dialog.classList.remove('theme-white');
         const onClose = this._onClose;
         this._onClose = null;
         if (!isConfirmed && onClose) onClose();
+        if (!this.overlay.classList.contains('active')) return;
+        if (this._closeTimer) {
+            clearTimeout(this._closeTimer);
+            this._closeTimer = null;
+        }
+        this.overlay.classList.add('closing');
+        this._closeTimer = setTimeout(() => {
+            this.overlay.classList.remove('active', 'closing');
+            this.dialog.classList.remove('theme-white');
+            this._closeTimer = null;
+        }, 180);
     },
 
     confirm(title, message, onConfirm, options = {}) {

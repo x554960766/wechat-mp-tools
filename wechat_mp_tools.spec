@@ -100,6 +100,7 @@ hiddenimports = [
     'backend.sign',
     'backend.runtime',
     'backend.channels',
+    'backend.channels_queue',
     'backend.rss_scheduler',
     'backend.transcode',
     'backend.kuaishou',

@@ -4,6 +4,7 @@
 const ChannelsLoginPage = {
     cookiePollTimer: null,
     settings: {},
+    lastProxyStatus: null,
 
     render() {
         return `
@@ -74,9 +75,17 @@ const ChannelsLoginPage = {
                     </h3>
                     <div style="font-size: 0.85rem; color: var(--text-muted); display: flex; gap: 12px; align-items: center;">
                         <span id="cert-status-badge" style="display: flex; align-items: center; gap: 4px;">CA 证书: <strong style="color: #ff9900;">检测中</strong></span>
+                        <button class="btn btn-secondary btn-sm" onclick="ChannelsLoginPage.checkProxyStatus()" style="padding: 4px 10px; font-size: 0.78rem;">🔄 刷新诊断</button>
+                        <button class="btn btn-secondary btn-sm" onclick="Router.navigate('channels_hub')" style="padding: 4px 10px; font-size: 0.78rem;">📥 采集与队列</button>
                     </div>
                 </div>
                 
+                <div style="padding: var(--spacing-md) var(--spacing-md) 0;">
+                    <div class="ch-diag-grid" id="channels-diag-grid">
+                        <div class="ch-diag-item"><span class="ch-dot idle"></span><div class="ch-diag-body"><div class="ch-diag-label">同步代理</div><div class="ch-diag-value">检测中...</div></div></div>
+                    </div>
+                </div>
+
                 <div style="padding: var(--spacing-md); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--spacing-md);">
                     <div style="flex: 1; min-width: 300px;">
                         <p style="font-size: 0.9rem; margin: 0 0 8px 0; color: var(--text-primary); font-weight: 500;">
@@ -103,11 +112,18 @@ const ChannelsLoginPage = {
                         <button class="btn btn-secondary" onclick="ChannelsLoginPage.clearWechatCache()" id="btn-clear-cache" title="解决视频号页面打不开或 API 未初始化" style="font-size: 0.85rem; padding: 10px 14px; color: var(--error, #e53e3e); border-color: rgba(229, 62, 62, 0.3); display: flex; align-items: center; gap: 6px;">
                             🧹 清理缓存
                         </button>
+                        <button class="btn btn-secondary" onclick="ChannelsLoginPage.disableLiteAppConfig()" id="btn-disable-liteapp" title="关闭微信 4.2.x 视频号 LiteApp 灰度开关 (handleFinder=false)" style="font-size: 0.85rem; padding: 10px 14px; display: flex; align-items: center; gap: 6px;">
+                            🔧 关闭 LiteApp 灰度
+                        </button>
+                        <button class="btn btn-secondary" onclick="ChannelsLoginPage.restoreLiteAppConfig()" id="btn-restore-liteapp" title="恢复 engineConfig.json 原始备份" style="font-size: 0.85rem; padding: 10px 14px; display: none; align-items: center; gap: 6px;">
+                            ↩️ 恢复 LiteApp 配置
+                        </button>
                         <button class="btn btn-secondary" onclick="ChannelsLoginPage.showMissingButtonGuide()" id="btn-missing-btn-guide" title="新版微信看不到「同步作品」按钮排查步骤" style="font-size: 0.85rem; padding: 10px 14px; display: flex; align-items: center; gap: 6px;">
                             ❓ 没看到同步按钮？
                         </button>
                     </div>
                 </div>
+                <div id="liteapp-config-banner" style="display:none;margin:0 var(--spacing-md) var(--spacing-md);padding:10px 14px;border-radius:8px;font-size:0.84rem;line-height:1.55;"></div>
             </div>
         `;
     },
@@ -258,11 +274,14 @@ const ChannelsLoginPage = {
     },
 
     renderProxyUI(status) {
+        this.lastProxyStatus = status || null;
         const proxyBadge = document.getElementById('proxy-status-badge');
         const certBadge = document.getElementById('cert-status-badge');
         const toggleBtn = document.getElementById('btn-toggle-proxy');
         const installBtn = document.getElementById('btn-install-cert');
         const uninstallBtn = document.getElementById('btn-uninstall-cert');
+        const restoreBtn = document.getElementById('btn-restore-liteapp');
+        const liteappBanner = document.getElementById('liteapp-config-banner');
         
         if (!proxyBadge || !toggleBtn) return;
         
@@ -295,6 +314,72 @@ const ChannelsLoginPage = {
                 uninstallBtn.style.display = 'none';
             }
         }
+
+        const lc = status.liteapp_config;
+        if (restoreBtn) {
+            restoreBtn.style.display = (lc && lc.has_backup) ? 'inline-flex' : 'none';
+        }
+        const diagGrid = document.getElementById('channels-diag-grid');
+        if (diagGrid) {
+            const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+            const hb = status.heartbeat || {};
+            const lcStatus = lc ? lc.status : 'not_found';
+            const lcCls = (lcStatus === 'disabled' || lcStatus === 'patched') ? 'ok' : ((lcStatus === 'enabled' || lcStatus === 'deferred' || lcStatus === 'tcc_blocked') ? 'warn' : 'idle');
+            const lcText = (lcStatus === 'disabled' || lcStatus === 'patched')
+                ? '已关闭 (handleFinder=false)'
+                : (lcStatus === 'enabled' || lcStatus === 'deferred')
+                    ? '灰度已开启 (阻断注入)'
+                    : (lcStatus === 'tcc_blocked' ? '沙盒权限受限' : '未检测到/旧版');
+            const hbCls = hb.connected ? (hb.api_ready ? 'ok' : 'warn') : 'idle';
+            const hbText = hb.connected
+                ? `已连通 (${hb.mode === 'liteapp' ? 'LiteApp' : 'Web'} · ${hb.ready_apis || 0} API)`
+                : '未检测到微信页面';
+            const upText = status.upstream_proxy ? `链式: ${status.upstream_proxy}` : '直连出网';
+            diagGrid.innerHTML = `
+                <div class="ch-diag-item"><span class="ch-dot ${status.proxy_running ? 'ok' : 'idle'}"></span><div class="ch-diag-body"><div class="ch-diag-label">本地代理</div><div class="ch-diag-value">${status.proxy_running ? `127.0.0.1:${esc(status.proxy_port || 5202)}` : '未启动'}</div></div></div>
+                <div class="ch-diag-item"><span class="ch-dot ${status.cert_installed ? 'ok' : 'warn'}"></span><div class="ch-diag-body"><div class="ch-diag-label">CA 根证书</div><div class="ch-diag-value">${status.cert_installed ? '已受系统信任' : '未信任'}</div></div></div>
+                <div class="ch-diag-item"><span class="ch-dot ${status.upstream_proxy ? 'ok' : 'idle'}"></span><div class="ch-diag-body"><div class="ch-diag-label">上游 VPN 探测</div><div class="ch-diag-value" title="${esc(upText)}">${esc(upText)}</div></div></div>
+                <div class="ch-diag-item"><span class="ch-dot ${lcCls}"></span><div class="ch-diag-body"><div class="ch-diag-label">LiteApp 灰度</div><div class="ch-diag-value">${esc(lcText)}</div></div></div>
+                <div class="ch-diag-item"><span class="ch-dot ${hbCls}"></span><div class="ch-diag-body"><div class="ch-diag-label">微信页面心跳</div><div class="ch-diag-value" title="${esc(hb.nickname || hb.url || '')}">${esc(hbText)}</div></div></div>
+            `;
+        }
+        if (liteappBanner) {
+            const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+            if (!lc || lc.status === 'not_found') {
+                liteappBanner.style.display = 'none';
+                liteappBanner.innerHTML = '';
+            } else if (lc.status === 'enabled' || lc.status === 'deferred') {
+                const filesHtml = (lc.active_files || []).map(f =>
+                    `<div style="font-family:monospace;font-size:0.78rem;word-break:break-all;margin-top:4px;">[${esc(f.version)}] ${esc(f.path)} (handleFinder=${esc(f.handle_finder)})</div>`
+                ).join('');
+                liteappBanner.style.display = 'block';
+                liteappBanner.style.background = 'rgba(255, 149, 0, 0.12)';
+                liteappBanner.style.border = '1px solid rgba(255, 149, 0, 0.35)';
+                liteappBanner.style.color = 'var(--text-primary)';
+                liteappBanner.innerHTML = `<strong>⚠️ 检测到微信 4.2.x 视频号 LiteApp 灰度已开启（handleFinder=true）：</strong>该模式下微信本地渲染视频号，页面不走代理会导致无法注入按钮。请先彻底退出微信，再点击「🔧 关闭 LiteApp 灰度」。${filesHtml}`;
+            } else if (lc.status === 'patched' || lc.status === 'disabled') {
+                liteappBanner.style.display = 'block';
+                liteappBanner.style.background = 'rgba(7, 193, 96, 0.08)';
+                liteappBanner.style.border = '1px solid rgba(7, 193, 96, 0.25)';
+                liteappBanner.style.color = 'var(--text-primary)';
+                liteappBanner.innerHTML = `<strong>✅ LiteApp 灰度自检通过：</strong><code>handleFinder=false</code>（已禁用视频号原生灰度接管${lc.has_backup ? '，原配置已备份' : ''}）。`;
+            } else if (lc.status === 'tcc_blocked') {
+                liteappBanner.style.display = 'block';
+                liteappBanner.style.background = 'rgba(255, 149, 0, 0.12)';
+                liteappBanner.style.border = '1px solid rgba(255, 149, 0, 0.35)';
+                liteappBanner.style.color = 'var(--text-primary)';
+                liteappBanner.innerHTML = `
+                    <div><strong>⚠️ 系统沙盒限制：</strong>${esc(lc.message)}</div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                        <button class="btn btn-secondary btn-sm" onclick="ChannelsLoginPage.openRadiumDir()">📂 在访达中打开 radium 目录</button>
+                        <button class="btn btn-secondary btn-sm" onclick="ChannelsLoginPage.openPrivacySettings()">⚙️ 打开系统设置（完全磁盘访问权限）</button>
+                    </div>
+                `;
+            } else {
+                liteappBanner.style.display = 'none';
+                liteappBanner.innerHTML = '';
+            }
+        }
     },
 
     async toggleProxy() {
@@ -315,15 +400,28 @@ const ChannelsLoginPage = {
                 } else {
                     Toast.success('同步助手启动成功！已配置系统代理');
                 }
-                if (res && res.cache_cleanup) {
-                    const cc = res.cache_cleanup;
+                const cc = res && res.cache_cleanup;
+                const lc = res && res.liteapp_config;
+                let guideShown = false;
+                if (cc) {
                     if (cc.status === 'deferred' || cc.status === 'tcc_blocked') {
                         Toast.warning(cc.message);
                         if (res.cert_installed !== false) {
-                            this.showMissingButtonGuide(cc);
+                            this.showMissingButtonGuide(cc, lc);
+                            guideShown = true;
                         }
                     } else if (cc.status === 'evicted') {
                         Toast.info(cc.message);
+                    }
+                }
+                if (lc) {
+                    if (lc.status === 'patched') {
+                        Toast.success(lc.message);
+                    } else if (lc.status === 'deferred' || lc.status === 'tcc_blocked') {
+                        Toast.warning(lc.message);
+                        if (!guideShown && res.cert_installed !== false) {
+                            this.showMissingButtonGuide(cc, lc);
+                        }
                     }
                 }
             }
@@ -378,11 +476,22 @@ const ChannelsLoginPage = {
         });
     },
 
-    showMissingButtonGuide(cacheCleanup = null) {
+    showMissingButtonGuide(cacheCleanup = null, liteappConfig = null) {
         const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const lc = liteappConfig || (this.lastProxyStatus && this.lastProxyStatus.liteapp_config) || null;
         const alertHtml = cacheCleanup && cacheCleanup.message
             ? `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(255,149,0,0.12);border:1px solid rgba(255,149,0,0.35);color:var(--text-primary);font-size:0.86rem;line-height:1.55;">
-                <strong>⚠️ 当前检测状态：</strong>${esc(cacheCleanup.message)}
+                <strong>⚠️ 缓存检测状态：</strong>${esc(cacheCleanup.message)}
+               </div>`
+            : '';
+        const liteappFilesHtml = (lc && Array.isArray(lc.active_files) && lc.active_files.length)
+            ? lc.active_files.map(f =>
+                `<div style="font-family:monospace;font-size:0.78rem;word-break:break-all;margin-top:4px;">[${esc(f.version)}] ${esc(f.path)} (handleFinder=${esc(f.handle_finder)})</div>`
+              ).join('')
+            : '';
+        const liteappAlertHtml = lc && lc.message
+            ? `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(49,130,206,0.1);border:1px solid rgba(49,130,206,0.3);color:var(--text-primary);font-size:0.86rem;line-height:1.55;">
+                <strong>🧩 LiteApp 灰度自检：</strong>${esc(lc.message)}${liteappFilesHtml}
                </div>`
             : '';
         Modal.open({
@@ -390,6 +499,7 @@ const ChannelsLoginPage = {
             content: `
                 <div style="font-size:0.88rem;line-height:1.65;color:var(--text-secondary);">
                     ${alertHtml}
+                    ${liteappAlertHtml}
                     <p style="margin:0 0 8px;">新版微信（4.2.x）默认启用 <strong>LiteApp</strong> 渲染，若按钮未出现请按顺序检查：</p>
                     <ol style="padding-left:18px;margin:0 0 12px;">
                         <li style="margin-bottom:6px;"><strong>确认服务与证书就绪：</strong>本页「同步助手」显示 <span style="color:#07c160;font-weight:600;">运行中</span> 且「CA 证书」显示 <span style="color:#07c160;font-weight:600;">已信任</span>。</li>
@@ -402,9 +512,14 @@ const ChannelsLoginPage = {
                         </li>
                         <li style="margin-bottom:6px;"><strong>排查代理冲突：</strong>暂时退出 Clash / Surge / v2ray 等其他代理软件，避免微信流量绕过本地代理（<code>127.0.0.1:5202</code>）。</li>
                         <li style="margin-bottom:6px;"><strong>重新进入作者主页：</strong>重启微信 → 打开视频号 → 点进<strong>任意作者个人主页</strong>，按钮会出现在操作区（<code>批量下载</code> / <code>同步作品</code>），若页面改版则 1 秒内会在<strong>右下角浮出绿色【同步当前作者作品】悬浮条</strong>。</li>
-                        <li><strong>终极兜底（关闭 4.2.x LiteApp 灰度）：</strong>彻底退出微信 → 找到微信数据目录最新修改的 <code>engineConfig.json</code>（先备份）→ 将 <code>featureSwitch.handleFinder</code> 改为 <code>false</code>（布尔值，不加引号）→ 保存并重启微信。</li>
+                        <li><strong>关闭 4.2.x LiteApp 灰度（#639）：</strong>彻底退出微信后，可直接点击下方「🔧 一键关闭 LiteApp 灰度」自动备份并修改最新 <code>engineConfig.json</code> 的 <code>featureSwitch.handleFinder</code> 为 <code>false</code>（也可在恢复按钮处随时还原）。</li>
                     </ol>
-                    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+                    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px;">
+                        ${(cacheCleanup?.status === 'tcc_blocked' || lc?.status === 'tcc_blocked') ? `
+                            <button class="btn btn-secondary" onclick="ChannelsLoginPage.openRadiumDir()">📂 在访达中打开 radium 目录</button>
+                            <button class="btn btn-secondary" onclick="ChannelsLoginPage.openPrivacySettings()">⚙️ 打开系统设置</button>
+                        ` : ''}
+                        <button class="btn btn-secondary" onclick="Modal.close(); ChannelsLoginPage.disableLiteAppConfig();">🔧 一键关闭 LiteApp 灰度</button>
                         <button class="btn btn-secondary" onclick="Modal.close(); ChannelsLoginPage.clearWechatCache();">🧹 尝试一键清理缓存</button>
                         <button class="btn btn-primary" onclick="Modal.close();">我知道了</button>
                     </div>
@@ -428,6 +543,56 @@ const ChannelsLoginPage = {
         }
     },
 
+    async disableLiteAppConfig() {
+        if (!confirm('此操作将自动备份微信最新的 engineConfig.json，并将 featureSwitch.handleFinder / handleFinderLive 改为 false，以回退至可注入网页模式。\n\n请在点击【确定】前确保已【彻底退出并关闭微信】！是否继续？')) {
+            return;
+        }
+        const btn = document.getElementById('btn-disable-liteapp');
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner" style="width: 14px; height: 14px; border-width: 2px; display: inline-block; vertical-align: middle; margin-right: 6px;"></span> 处理中...';
+        }
+        try {
+            const res = await API.channels.disableLiteAppConfig();
+            Toast.success(res.message || '已关闭微信 LiteApp 视频号灰度！请重新打开微信生效。');
+            await this.checkProxyStatus();
+        } catch (err) {
+            if (err?.data?.status === 'tcc_blocked' || (err?.message || '').includes('Operation not permitted')) {
+                this.showTccBlockedModal('修改 LiteApp 配置', err.message || '');
+            }
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = '🔧 关闭 LiteApp 灰度';
+            }
+        }
+    },
+
+    async restoreLiteAppConfig() {
+        if (!confirm('确定要恢复微信 engineConfig.json 原始备份吗？\n\n请在点击【确定】前确保已【彻底退出并关闭微信】！')) {
+            return;
+        }
+        const btn = document.getElementById('btn-restore-liteapp');
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner" style="width: 14px; height: 14px; border-width: 2px; display: inline-block; vertical-align: middle; margin-right: 6px;"></span> 恢复中...';
+        }
+        try {
+            const res = await API.channels.restoreLiteAppConfig();
+            Toast.success(res.message || '已恢复微信 LiteApp 配置！');
+            await this.checkProxyStatus();
+        } catch (err) {
+            if (err?.data?.status === 'tcc_blocked' || (err?.message || '').includes('Operation not permitted')) {
+                this.showTccBlockedModal('恢复 LiteApp 配置', err.message || '');
+            }
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = '↩️ 恢复 LiteApp 配置';
+            }
+        }
+    },
+
     async clearWechatCache() {
         if (!confirm('此操作将尝试清除微信内置浏览器的网页缓存，以解决视频号 API 无法初始化或页面打不开的问题。\n\n请在点击【确定】之前，确保您已在电脑上【彻底退出并关闭微信】！是否继续？')) {
             return;
@@ -444,12 +609,60 @@ const ChannelsLoginPage = {
             alert(res.message || '已成功清除微信网页缓存！');
             Toast.success('清除缓存成功！');
         } catch (err) {
-            // Error already toasted by API wrapper
+            if (
+                err?.data?.status === 'tcc_blocked' ||
+                err?.code === 'TCC_BLOCKED' ||
+                (err?.message || '').includes('Operation not permitted')
+            ) {
+                this.showTccBlockedModal('清理微信缓存', err.message || '', err?.data?.radium_dir || '');
+            }
         } finally {
             if (btn) {
                 btn.disabled = false;
                 btn.innerHTML = '🧹 清理缓存';
             }
         }
+    },
+
+    async openRadiumDir() {
+        try {
+            const res = await API.channels.openRadiumDir();
+            Toast.success(res.message || '已在访达中打开微信 radium 目录');
+        } catch (_) {}
+    },
+
+    async openPrivacySettings() {
+        try {
+            const res = await API.channels.openPrivacySettings();
+            Toast.success(res.message || '已打开系统设置 → 完全磁盘访问权限');
+        } catch (_) {}
+    },
+
+    showTccBlockedModal(actionLabel, detailMessage, radiumPath = '') {
+        const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const displayPath = radiumPath || '~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium';
+        Modal.open({
+            title: '🔒 macOS 系统沙盒限制（TCC）',
+            content: `
+                <div style="font-size:0.88rem;line-height:1.65;color:var(--text-secondary);">
+                    <div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(255,149,0,0.12);border:1px solid rgba(255,149,0,0.35);color:var(--text-primary);">
+                        <strong>${esc(actionLabel)}被 macOS 沙盒拦截：</strong><br>${esc(detailMessage)}
+                    </div>
+                    <p style="margin:0 0 6px;color:var(--text-primary);"><strong>方案一（无需授权，推荐快速处理）：</strong></p>
+                    <ol style="padding-left:18px;margin:0 0 10px;">
+                        <li>先按 <code>Command + Q</code> <strong>彻底退出微信</strong>。</li>
+                        <li>点击下方「<strong>📂 在访达中打开 radium 目录</strong>」，移走或删除 <code>cache</code> 与 <code>web/profiles</code>（若是关闭 LiteApp 灰度，则编辑最新版本的 <code>engineConfig.json</code>，将 <code>featureSwitch.handleFinder</code> 改为 <code>false</code>）。</li>
+                    </ol>
+                    <div style="margin:6px 0 12px;padding:8px 10px;background:var(--bg-tertiary,rgba(0,0,0,0.05));border-radius:6px;font-family:monospace;font-size:0.78rem;word-break:break-all;">${esc(displayPath)}</div>
+                    <p style="margin:0 0 6px;color:var(--text-primary);"><strong>方案二（一次授权，后续支持一键自动处理）：</strong></p>
+                    <p style="margin:0 0 14px;">点击下方「<strong>⚙️ 打开系统设置（完全磁盘访问权限）</strong>」，在列表中勾选启动本工具的终端 / IDE / 应用后重启本服务，即可直接一键清理缓存与关闭灰度。</p>
+                    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+                        <button class="btn btn-primary" onclick="ChannelsLoginPage.openRadiumDir()">📂 在访达中打开 radium 目录</button>
+                        <button class="btn btn-secondary" onclick="ChannelsLoginPage.openPrivacySettings()">⚙️ 打开系统设置（完全磁盘访问权限）</button>
+                        <button class="btn btn-secondary" onclick="Modal.close()">我知道了</button>
+                    </div>
+                </div>
+            `
+        });
     }
 };

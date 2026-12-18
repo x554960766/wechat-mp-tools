@@ -104,8 +104,11 @@ const API = {
         add(account) { return API.post('/api/accounts', account); },
         remove(fakeid) { return API.delete(`/api/accounts/${fakeid}`); },
         update(fakeid, data) { return API.put(`/api/accounts/${fakeid}`, data); },
-        rssSubscribe(fakeid, interval_minutes = 60) {
-            return API.post(`/api/accounts/${fakeid}/rss-subscribe`, { interval_minutes });
+        rssSubscribe(fakeid, intervalOrPayload = 60) {
+            const payload = (intervalOrPayload && typeof intervalOrPayload === 'object')
+                ? intervalOrPayload
+                : { interval_minutes: intervalOrPayload };
+            return API.post(`/api/accounts/${fakeid}/rss-subscribe`, payload);
         },
         rssUnsubscribe(fakeid) {
             return API.delete(`/api/accounts/${fakeid}/rss-subscribe`);
@@ -252,6 +255,65 @@ const API = {
         installCert() { return API.post('/api/channels/proxy/install-cert'); },
         uninstallCert() { return API.post('/api/channels/proxy/uninstall-cert'); },
         clearCache() { return API.post('/api/channels/clear-cache'); },
+        openRadiumDir() { return API.post('/api/channels/open-radium-dir'); },
+        openPrivacySettings() { return API.post('/api/channels/open-privacy-settings'); },
+        getLiteAppConfig() { return API.get('/api/channels/liteapp-config'); },
+        disableLiteAppConfig() { return API.post('/api/channels/liteapp-config/disable'); },
+        restoreLiteAppConfig() { return API.post('/api/channels/liteapp-config/restore'); },
+        getDiagnostics() { return API.get('/api/channels/diagnostics'); },
+        getDownloadedIds() { return API.get('/api/channels/downloaded-ids', { showError: false }); },
+        getQueue(status = 'all') { return API.get(`/api/channels/queue?status=${encodeURIComponent(status || 'all')}`); },
+        enqueueQueue(items, force = false) { return API.post('/api/channels/queue/enqueue', { items, force }); },
+        setQueueConcurrency(concurrency) { return API.post('/api/channels/queue/concurrency', { concurrency }); },
+        pauseQueueTask(id) { return API.post(`/api/channels/queue/pause/${encodeURIComponent(id)}`); },
+        resumeQueueTask(id) { return API.post(`/api/channels/queue/resume/${encodeURIComponent(id)}`); },
+        cancelQueueTask(id) { return API.post(`/api/channels/queue/cancel/${encodeURIComponent(id)}`); },
+        retryQueueTask(id) { return API.post(`/api/channels/queue/retry/${encodeURIComponent(id)}`); },
+        deleteQueueTask(id) { return API.delete(`/api/channels/queue/${encodeURIComponent(id)}`); },
+        pauseAllQueue() { return API.post('/api/channels/queue/pause-all'); },
+        resumeAllQueue() { return API.post('/api/channels/queue/resume-all'); },
+        retryFailedQueue() { return API.post('/api/channels/queue/retry-failed'); },
+        clearFinishedQueue() { return API.post('/api/channels/queue/clear-finished'); },
+        getBrowseHistory(params = {}) {
+            const qs = new URLSearchParams(params).toString();
+            return API.get('/api/channels/browse-history' + (qs ? `?${qs}` : ''));
+        },
+        deleteBrowseHistory(ids) { return API.request('/api/channels/browse-history', { method: 'DELETE', body: { ids } }); },
+        clearBrowseHistory() { return API.delete('/api/channels/browse-history'); },
+        getCollections(bucket = 'liked', q = '') {
+            return API.get(`/api/channels/collections?bucket=${encodeURIComponent(bucket)}&q=${encodeURIComponent(q || '')}`);
+        },
+        clearCollections(bucket, ids = null) {
+            return API.request(`/api/channels/collections?bucket=${encodeURIComponent(bucket)}`, {
+                method: 'DELETE',
+                body: ids ? { bucket, ids } : { bucket },
+            });
+        },
+        batchParse(payload) { return API.post('/api/channels/batch-parse', payload); },
+        async exportData(payload) {
+            const resp = await fetch(`${API.baseUrl}/api/channels/export`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload || {}),
+            });
+            if (!resp.ok) {
+                let errMsg = `HTTP ${resp.status}`;
+                try { const d = await resp.json(); errMsg = d.error || errMsg; } catch (_) {}
+                throw new Error(errMsg);
+            }
+            const blob = await resp.blob();
+            const cd = resp.headers.get('content-disposition') || '';
+            const m = cd.match(/filename="?([^"]+)"?/i);
+            const filename = m ? m[1] : `channels_export.${(payload && payload.format) || 'csv'}`;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        },
     },
 
     // ── Video Transcoder API ─────────────────────────

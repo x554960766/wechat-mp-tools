@@ -111,7 +111,33 @@ def update_settings():
     data = request.get_json() or {}
     settings = get_settings()
     settings.update(data)
+    if "rss_interval_schedules_enabled" in data:
+        settings["rss_interval_schedules_enabled"] = bool(settings.get("rss_interval_schedules_enabled"))
+    if "rss_interval_schedules" in data:
+        try:
+            from backend.rss_scheduler import rss_scheduler
+            settings["rss_interval_schedules"] = rss_scheduler.normalize_interval_schedules(
+                settings.get("rss_interval_schedules")
+            )
+        except Exception:
+            pass
     save_settings(settings)
+    if any(
+        k in data
+        for k in (
+            "rss_interval_schedules_enabled",
+            "rss_interval_schedules",
+            "rss_start_hour",
+            "rss_start_minute",
+            "rss_end_hour",
+            "rss_end_minute",
+        )
+    ):
+        try:
+            from backend.rss_scheduler import rss_scheduler
+            rss_scheduler.recalculate_schedules()
+        except Exception:
+            pass
     return jsonify({"message": "设置已保存"})
 
 

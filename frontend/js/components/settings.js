@@ -4,6 +4,7 @@
 const SettingsPage = {
     settings: {},
     cookiePollTimer: null,
+    rssIntervalSchedules: [],
 
     render() {
         let startOptions = '';
@@ -112,6 +113,25 @@ const SettingsPage = {
                             <input type="text" class="form-input" id="setting-channels-worker" placeholder="https://your-worker.your-name.workers.dev" />
                             <div class="form-hint">配置您专属的 Cloudflare Worker 网页中转解析服务，避免共享公共解析站。</div>
                         </div>
+                        <div class="form-group" style="margin-top: var(--spacing-md);">
+                            <label class="form-label" for="setting-channels-template">视频号文件名模板 (留空使用默认命名)</label>
+                            <input type="text" class="form-input" id="setting-channels-template" placeholder="例如：{date}_{author}_{title}_{resolution}" />
+                            <div class="form-hint">可用占位符：<code>{date}</code> <code>{datetime}</code> <code>{author}</code> <code>{title}</code> <code>{video_id}</code> <code>{resolution}</code> <code>{duration}</code></div>
+                        </div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:var(--spacing-sm);">
+                            <div class="form-group">
+                                <label class="form-label" for="setting-channels-concurrency">队列并发下载数 (1-4)</label>
+                                <input type="number" class="form-input" id="setting-channels-concurrency" min="1" max="4" />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="setting-channels-retries">断点续传自动重试次数 (0-6)</label>
+                                <input type="number" class="form-input" id="setting-channels-retries" min="0" max="6" />
+                            </div>
+                        </div>
+                        <label class="form-checkbox-label" style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+                            <input type="checkbox" id="setting-channels-browse-capture" style="width:18px;height:18px;accent-color:var(--primary);" />
+                            <span>开启无感浏览捕获池（刷视频号自动收录到「采集与队列」）</span>
+                        </label>
                     </div>
                 </div>
 
@@ -209,6 +229,32 @@ const SettingsPage = {
 
                         <hr style="border: 0; border-top: 1px solid var(--border-color); margin: var(--spacing-md) 0;" />
 
+                        <!-- 全局分时间段抓取间隔配置 -->
+                        <div class="form-group">
+                            <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                <input type="checkbox" id="setting-rss-schedules-enabled" onchange="SettingsPage.toggleRssSchedules()" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                <span>启用全局分时间段抓取间隔</span>
+                            </label>
+                            <div class="form-hint">对未单独配置分时段的订阅生效，可实现白天/工作时段快速抓取、夜间低频抓取（支持跨午夜如 22:00-08:00）</div>
+                        </div>
+                        <div id="setting-rss-schedules-panel" class="collapsible-panel">
+                            <div class="collapsible-inner">
+                                <div style="margin-top: 10px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-glass);">
+                                    <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px;">
+                                        <span style="font-size: 0.8rem; color: var(--text-muted);">快捷模板：</span>
+                                        <button type="button" class="btn btn-secondary btn-sm" style="padding: 3px 8px; font-size: 0.75rem;" onclick="SettingsPage.applyRssSchedulePreset('day_night')">白天快 / 夜间慢</button>
+                                        <button type="button" class="btn btn-secondary btn-sm" style="padding: 3px 8px; font-size: 0.75rem;" onclick="SettingsPage.applyRssSchedulePreset('work_hours')">上班时段快速</button>
+                                    </div>
+                                    <div id="setting-rss-schedule-rows" style="display: flex; flex-direction: column; gap: 8px;"></div>
+                                    <div style="margin-top: 10px;">
+                                        <button type="button" class="btn btn-secondary btn-sm" onclick="SettingsPage.addRssScheduleRow()">+ 添加时间段</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <hr style="border: 0; border-top: 1px solid var(--border-color); margin: var(--spacing-md) 0;" />
+
                         <!-- 上传开关 + 上传配置 — 仅控制上传行为 -->
                         <div class="form-group">
                             <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
@@ -217,16 +263,18 @@ const SettingsPage = {
                             </label>
                             <div class="form-hint">开启后自动抓取下载成功时上传新文章到指定接口</div>
                         </div>
-                        <div id="setting-rss-upload-panel" style="display: none;">
-                            <div class="form-group" style="margin-top: var(--spacing-md);">
-                                <label class="form-label" for="setting-device-id">设备 ID (deviceId)</label>
-                                <input type="text" class="form-input" id="setting-device-id" placeholder="请输入设备 ID..." />
-                                <div class="form-hint">RSS 上传接口 payload 中的 deviceId 配置</div>
-                            </div>
-                            <div class="form-group">
-                                <label class="form-label" for="setting-rss-upload-url">上传接口地址</label>
-                                <input type="url" class="form-input" id="setting-rss-upload-url" placeholder="https://example.com/api/data/gzhAdd" />
-                                <div class="form-hint">接口接收 articles 与 deviceId；正文 content 会以 base64 字符串上传</div>
+                        <div id="setting-rss-upload-panel" class="collapsible-panel">
+                            <div class="collapsible-inner">
+                                <div class="form-group" style="margin-top: var(--spacing-md);">
+                                    <label class="form-label" for="setting-device-id">设备 ID (deviceId)</label>
+                                    <input type="text" class="form-input" id="setting-device-id" placeholder="请输入设备 ID..." />
+                                    <div class="form-hint">RSS 上传接口 payload 中的 deviceId 配置</div>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label" for="setting-rss-upload-url">上传接口地址</label>
+                                    <input type="url" class="form-input" id="setting-rss-upload-url" placeholder="https://example.com/api/data/gzhAdd" />
+                                    <div class="form-hint">接口接收 articles 与 deviceId；正文 content 会以 base64 字符串上传</div>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -316,6 +364,7 @@ const SettingsPage = {
         const rssStartMinute = document.getElementById('setting-rss-start-minute');
         const rssEndHour = document.getElementById('setting-rss-end-hour');
         const rssEndMinute = document.getElementById('setting-rss-end-minute');
+        const rssSchedulesEnabled = document.getElementById('setting-rss-schedules-enabled');
         const rssUploadEnabled = document.getElementById('setting-rss-upload-enabled');
         const rssUploadUrl = document.getElementById('setting-rss-upload-url');
         const rssBaseUrl = document.getElementById('setting-rss-base-url');
@@ -347,12 +396,28 @@ const SettingsPage = {
         if (maxArticlesInput) maxArticlesInput.value = data.max_articles || 50;
         if (maxRetriesInput) maxRetriesInput.value = data.max_retries || 3;
         if (chWorkerInput) chWorkerInput.value = data.custom_channels_worker || '';
+        const chTmplInput = document.getElementById('setting-channels-template');
+        if (chTmplInput) chTmplInput.value = data.channels_filename_template || '';
+        const chConcInput = document.getElementById('setting-channels-concurrency');
+        if (chConcInput) chConcInput.value = data.channels_download_concurrency || 2;
+        const chRetryInput = document.getElementById('setting-channels-retries');
+        if (chRetryInput) chRetryInput.value = data.channels_download_retries !== undefined ? data.channels_download_retries : 3;
+        const chBrowseCheck = document.getElementById('setting-channels-browse-capture');
+        if (chBrowseCheck) chBrowseCheck.checked = data.channels_browse_capture !== false;
         if (wereadUrlInput) wereadUrlInput.value = data.weread_platform_url || 'https://weread.111965.xyz';
         if (deviceIdInput) deviceIdInput.value = data.device_id || '公众号_caiji100';
         if (rssStartHour) rssStartHour.value = data.rss_start_hour !== undefined ? data.rss_start_hour : 0;
         if (rssStartMinute) rssStartMinute.value = data.rss_start_minute !== undefined ? data.rss_start_minute : 0;
         if (rssEndHour) rssEndHour.value = data.rss_end_hour !== undefined ? data.rss_end_hour : 24;
         if (rssEndMinute) rssEndMinute.value = data.rss_end_minute !== undefined ? data.rss_end_minute : 0;
+        this.rssIntervalSchedules = Array.isArray(data.rss_interval_schedules)
+            ? data.rss_interval_schedules.map(r => ({
+                start: r.start || '08:00',
+                end: r.end === '24:00' ? '00:00' : (r.end || '22:00'),
+                interval_minutes: parseInt(r.interval_minutes, 10) || 60,
+            }))
+            : [];
+        if (rssSchedulesEnabled) rssSchedulesEnabled.checked = !!data.rss_interval_schedules_enabled;
         if (rssUploadEnabled) rssUploadEnabled.checked = data.rss_upload_enabled !== undefined ? !!data.rss_upload_enabled : false;
         if (rssUploadUrl) rssUploadUrl.value = data.rss_upload_url || '';
         if (rssBaseUrl) rssBaseUrl.value = data.rss_base_url || '';
@@ -363,16 +428,143 @@ const SettingsPage = {
         if (biliDanmaku) biliDanmaku.checked = data.media_bili_danmaku === true;
         if (biliSubtitle) biliSubtitle.checked = data.media_bili_subtitle === true;
         if (biliPoster) biliPoster.checked = data.media_bili_poster === true;
-        this.toggleRssUpload();
+        this.renderRssScheduleRows();
+        this.toggleRssSchedules(true);
+        this.toggleRssUpload(true);
         this.syncRssEndMinute();
     },
 
+    formatRssIntervalOption(minutes) {
+        const m = Math.max(1, parseInt(minutes, 10) || 60);
+        const jitter = Math.max(1, Math.round(m * 0.25));
+        const min = Math.max(1, m - jitter);
+        const max = m + jitter;
+        const fmtDur = (v) => {
+            if (v < 60) return `${v} 分钟`;
+            const h = v / 60;
+            return `${Number.isInteger(h) ? h : Number(h.toFixed(1))} 小时`;
+        };
+        const range = max <= 180 ? `约 ${min}-${max} 分钟随机` : `约 ${fmtDur(min)} - ${fmtDur(max)} 随机`;
+        const prefix = m <= 15 ? '⚡ ' : '';
+        return `${prefix}每 ${fmtDur(m)} (${range})`;
+    },
 
-    toggleRssUpload() {
+    syncRssSchedulesFromDom() {
+        const container = document.getElementById('setting-rss-schedule-rows');
+        if (!container) return;
+        const rows = container.querySelectorAll('.setting-rss-schedule-row');
+        if (!rows.length) return;
+        this.rssIntervalSchedules = Array.from(rows).map(row => ({
+            start: row.querySelector('.setting-rss-rule-start')?.value || '08:00',
+            end: row.querySelector('.setting-rss-rule-end')?.value || '22:00',
+            interval_minutes: parseInt(row.querySelector('.setting-rss-rule-interval')?.value, 10) || 60,
+        }));
+    },
+
+    renderRssScheduleRows() {
+        const container = document.getElementById('setting-rss-schedule-rows');
+        if (!container) return;
+        if (!this.rssIntervalSchedules.length) {
+            container.innerHTML = '<div style="font-size: 0.8rem; color: var(--text-muted);">暂无时间段，点击下方添加或使用快捷模板</div>';
+            return;
+        }
+        const baseOptions = [5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440];
+        container.innerHTML = this.rssIntervalSchedules.map((rule, idx) => {
+            const val = parseInt(rule.interval_minutes, 10) || 60;
+            const opts = (baseOptions.includes(val) ? baseOptions : [...baseOptions, val].sort((a, b) => a - b))
+                .map(m => `<option value="${m}" ${m === val ? 'selected' : ''}>${this.formatRssIntervalOption(m)}</option>`)
+                .join('');
+            const startVal = String(rule.start || '08:00').replace(/"/g, '&quot;');
+            const endVal = String(rule.end || '22:00').replace(/"/g, '&quot;');
+            return `
+                <div class="setting-rss-schedule-row" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <input type="time" class="form-input setting-rss-rule-start" value="${startVal}" style="width: 112px; padding: 4px 8px; font-size: 0.84rem;" />
+                    <span style="color: var(--text-muted); font-size: 0.84rem;">至</span>
+                    <input type="time" class="form-input setting-rss-rule-end" value="${endVal}" style="width: 112px; padding: 4px 8px; font-size: 0.84rem;" />
+                    <select class="form-input setting-rss-rule-interval" style="flex: 1; min-width: 165px; padding: 4px 8px; font-size: 0.84rem;">
+                        ${opts}
+                    </select>
+                    <button type="button" class="btn btn-secondary btn-sm" style="padding: 4px 8px; font-size: 0.78rem;" onclick="SettingsPage.removeRssScheduleRow(${idx})" title="删除该时间段">✕</button>
+                </div>
+            `;
+        }).join('');
+    },
+
+    _setCollapsibleOpen(panel, open, immediate = false) {
+        if (!panel) return;
+        if (immediate) {
+            panel.classList.add('no-transition');
+            panel.classList.toggle('is-open', !!open);
+            void panel.offsetHeight;
+            panel.classList.remove('no-transition');
+        } else {
+            panel.classList.toggle('is-open', !!open);
+        }
+    },
+
+    toggleRssSchedules(immediate = false) {
+        const enabledEl = document.getElementById('setting-rss-schedules-enabled');
+        const panel = document.getElementById('setting-rss-schedules-panel');
+        if (!panel) return;
+        const checked = !!(enabledEl && enabledEl.checked);
+        if (checked && this.rssIntervalSchedules.length === 0) {
+            this.rssIntervalSchedules = [
+                { start: '08:00', end: '22:00', interval_minutes: 15 },
+                { start: '22:00', end: '08:00', interval_minutes: 120 },
+            ];
+            this.renderRssScheduleRows();
+        }
+        this._setCollapsibleOpen(panel, checked, immediate);
+    },
+
+    addRssScheduleRow() {
+        this.syncRssSchedulesFromDom();
+        if (this.rssIntervalSchedules.length >= 12) {
+            Toast.warning('最多支持配置 12 个时间段');
+            return;
+        }
+        this.rssIntervalSchedules.push({ start: '08:00', end: '22:00', interval_minutes: 30 });
+        this.renderRssScheduleRows();
+    },
+
+    removeRssScheduleRow(idx) {
+        this.syncRssSchedulesFromDom();
+        if (idx >= 0 && idx < this.rssIntervalSchedules.length) {
+            this.rssIntervalSchedules.splice(idx, 1);
+            this.renderRssScheduleRows();
+        }
+    },
+
+    applyRssSchedulePreset(type) {
+        if (type === 'work_hours') {
+            this.rssIntervalSchedules = [
+                { start: '09:00', end: '18:00', interval_minutes: 10 },
+                { start: '18:00', end: '09:00', interval_minutes: 120 },
+            ];
+        } else {
+            this.rssIntervalSchedules = [
+                { start: '08:00', end: '22:00', interval_minutes: 15 },
+                { start: '22:00', end: '08:00', interval_minutes: 120 },
+            ];
+        }
+        this.renderRssScheduleRows();
+    },
+
+    collectRssSchedules() {
+        this.syncRssSchedulesFromDom();
+        return this.rssIntervalSchedules.map(r => ({
+            start: r.start,
+            end: r.end,
+            interval_minutes: Math.max(1, parseInt(r.interval_minutes, 10) || 60),
+        }));
+    },
+
+
+    toggleRssUpload(immediate = false) {
         const rssUploadEnabled = document.getElementById('setting-rss-upload-enabled');
         const panel = document.getElementById('setting-rss-upload-panel');
         if (!panel) return;
-        panel.style.display = rssUploadEnabled && rssUploadEnabled.checked ? 'block' : 'none';
+        this._setCollapsibleOpen(panel, !!(rssUploadEnabled && rssUploadEnabled.checked), immediate);
     },
 
 
@@ -409,6 +601,7 @@ const SettingsPage = {
         const rssStartMinute = document.getElementById('setting-rss-start-minute');
         const rssEndHour = document.getElementById('setting-rss-end-hour');
         const rssEndMinute = document.getElementById('setting-rss-end-minute');
+        const rssSchedulesEnabled = document.getElementById('setting-rss-schedules-enabled');
         const rssUploadEnabled = document.getElementById('setting-rss-upload-enabled');
         const rssUploadUrl = document.getElementById('setting-rss-upload-url');
         const rssBaseUrl = document.getElementById('setting-rss-base-url');
@@ -425,6 +618,18 @@ const SettingsPage = {
             return;
         }
 
+        const collectedSchedules = this.collectRssSchedules();
+        if (rssSchedulesEnabled && rssSchedulesEnabled.checked) {
+            if (!collectedSchedules.length) {
+                Toast.warning('请至少保留一条分时间段规则，或关闭全局分时间段开关');
+                return;
+            }
+            if (collectedSchedules.some(r => !r.start || !r.end || r.start === r.end)) {
+                Toast.warning('请确保每条分时间段的开始和结束时间完整且不相同');
+                return;
+            }
+        }
+
         const settings = {
             ...this.settings,
             download_dir: dirInput.value.trim(),
@@ -438,12 +643,18 @@ const SettingsPage = {
             max_articles: parseInt(maxArticlesInput.value) || 50,
             max_retries: parseInt(maxRetriesInput.value) || 3,
             custom_channels_worker: chWorkerInput ? chWorkerInput.value.trim() : '',
+            channels_filename_template: document.getElementById('setting-channels-template')?.value.trim() || '',
+            channels_download_concurrency: Math.max(1, Math.min(4, parseInt(document.getElementById('setting-channels-concurrency')?.value, 10) || 2)),
+            channels_download_retries: Math.max(0, Math.min(6, parseInt(document.getElementById('setting-channels-retries')?.value, 10) || 0)),
+            channels_browse_capture: document.getElementById('setting-channels-browse-capture')?.checked !== false,
             weread_platform_url: (wereadUrlInput ? wereadUrlInput.value.trim() : '') || 'https://weread.111965.xyz',
             device_id: deviceIdInput ? (deviceIdInput.value.trim() || '公众号_caiji100') : '公众号_caiji100',
             rss_start_hour: rssStartHour ? parseInt(rssStartHour.value) : 0,
             rss_start_minute: rssStartMinute ? parseInt(rssStartMinute.value) : 0,
             rss_end_hour: rssEndHour ? parseInt(rssEndHour.value) : 24,
             rss_end_minute: rssEndMinute && !rssEndMinute.disabled ? parseInt(rssEndMinute.value) : 0,
+            rss_interval_schedules_enabled: rssSchedulesEnabled ? rssSchedulesEnabled.checked : false,
+            rss_interval_schedules: collectedSchedules,
             rss_upload_enabled: rssUploadEnabled ? rssUploadEnabled.checked : false,
             rss_upload_url: rssUploadUrl ? rssUploadUrl.value.trim() : '',
             rss_base_url: rssBaseUrl ? rssBaseUrl.value.trim() : '',
@@ -489,6 +700,8 @@ const SettingsPage = {
                 rss_start_minute: 0,
                 rss_end_hour: 24,
                 rss_end_minute: 0,
+                rss_interval_schedules_enabled: false,
+                rss_interval_schedules: [],
                 rss_upload_enabled: false,
                 rss_upload_url: '',
                 rss_base_url: '',
@@ -504,6 +717,10 @@ const SettingsPage = {
                 media_bili_poster: false,
                 bili_download_danmaku: false,
                 bili_download_subtitle: false,
+                channels_filename_template: '',
+                channels_download_concurrency: 2,
+                channels_download_retries: 3,
+                channels_browse_capture: true,
             };
             try {
                 await API.settings.save(defaults);

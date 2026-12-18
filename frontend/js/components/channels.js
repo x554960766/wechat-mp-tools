@@ -57,6 +57,27 @@ const ChannelsPage = {
             <div id="channels-result-container" style="display: none;">
                 <!-- 动态填充 -->
             </div>
+
+            <!-- 批量导入（多分享链接 / JSON 清单） -->
+            <div class="card" style="margin-top: var(--spacing-lg);">
+                <div class="card-header" style="display:flex;justify-content:space-between;align-items:center;">
+                    <h3 class="card-title">📦 批量导入与解析（多链接 / JSON 清单）</h3>
+                    <button class="btn btn-secondary btn-sm" onclick="Router.navigate('channels_hub?tab=queue')">📥 查看下载队列</button>
+                </div>
+                <div class="form-group" style="margin-top: var(--spacing-md);">
+                    <textarea id="channels-batch-input" class="form-input" rows="4" placeholder="粘贴多条视频号分享链接（每行一条或混合文本），或粘贴标准/nobiyou导出的 JSON 视频数组..." style="font-family:monospace;font-size:0.84rem;"></textarea>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                    <button class="btn btn-primary" id="btn-channels-batch-parse" onclick="ChannelsPage.runBatchImport()">⚡ 批量解析并入队列</button>
+                    <select id="channels-batch-quality" class="form-select" style="width:140px;">
+                        <option value="default">默认画质</option>
+                        <option value="raw">原始原画</option>
+                        <option value="h265">H265 极高</option>
+                        <option value="h264">H264 兼容</option>
+                    </select>
+                </div>
+                <div id="channels-batch-result" style="display:none;margin-top:12px;font-size:0.85rem;"></div>
+            </div>
         `;
     },
 
@@ -475,6 +496,47 @@ const ChannelsPage = {
             Toast.success('视频无密直链已复制到剪贴板！');
         } catch (err) {
             Toast.warning('复制直链失败，请手动选择复制');
+        }
+    },
+
+    async runBatchImport() {
+        const input = document.getElementById('channels-batch-input');
+        const btn = document.getElementById('btn-channels-batch-parse');
+        const resDiv = document.getElementById('channels-batch-result');
+        const quality = document.getElementById('channels-batch-quality')?.value || 'default';
+        const raw = (input?.value || '').trim();
+        if (!raw) {
+            Toast.warning('请先输入多条分享链接或 JSON 清单');
+            return;
+        }
+        let payload = { text: raw };
+        if (raw.startsWith('[') || raw.startsWith('{')) {
+            try {
+                const parsed = JSON.parse(raw);
+                payload = { items: parsed };
+            } catch (_) {}
+        }
+        if (btn) btn.disabled = true;
+        if (resDiv) {
+            resDiv.style.display = 'block';
+            resDiv.innerHTML = '正在解析输入内容...';
+        }
+        try {
+            const resp = await API.channels.batchParse(payload);
+            const okItems = (resp.results || []).filter(r => r.ok && r.item).map(r => ({ ...r.item, quality }));
+            if (okItems.length > 0) {
+                const enq = await API.channels.enqueueQueue(okItems, false);
+                Toast.success(`解析成功 ${resp.ok_count} 条，已入队列 ${enq.added} 条（跳过重复 ${enq.dedup_skipped} 条）`);
+                if (resDiv) {
+                    resDiv.innerHTML = `✅ 成功解析 <strong>${resp.ok_count}</strong> 条，失败 <strong>${resp.fail_count || 0}</strong> 条，已加入后台队列 <strong>${enq.added}</strong> 条。`;
+                }
+            } else {
+                if (resDiv) resDiv.innerHTML = `⚠️ 未解析到可下载的视频（失败 ${resp.fail_count || 0} 条）。`;
+            }
+        } catch (err) {
+            if (resDiv) resDiv.innerHTML = `❌ 批量解析失败: ${this.esc(err.message)}`;
+        } finally {
+            if (btn) btn.disabled = false;
         }
     },
 

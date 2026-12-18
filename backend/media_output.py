@@ -179,7 +179,8 @@ def _safe_recorded_path(root, relative):
 
 
 def allocate_media_path(root, platform, identity, author, published, caption, *, album=False,
-                        suffix=".mp4", part=None, use_folders=None, directory=None, legacy_paths=()):
+                        suffix=".mp4", part=None, use_folders=None, directory=None, legacy_paths=(),
+                        stem_override=None):
     """Reserve once per work. Receipts stay in private data, never media folders.
 
     An existing unrelated filename is never assumed to be the same work. Only
@@ -219,7 +220,7 @@ def allocate_media_path(root, platform, identity, author, published, caption, *,
                 index[key] = {"work_id": identity, "kind": kind, "path": str(candidate.relative_to(root)), "legacy": True}
                 _save_index(index_file, index)
                 return candidate
-        stem = named_media_stem(author, published, caption, part)
+        stem = clean_component(stem_override, limit=120, fallback="作品") if stem_override else named_media_stem(author, published, caption, part)
         short_id = re.sub(r"[^A-Za-z0-9]", "", identity)[-8:] or hashlib.sha256(identity.encode()).hexdigest()[:8]
         owned_paths = {record.get("path") for other_key, record in index.items()
                        if other_key != key and isinstance(record, dict)}

@@ -99,6 +99,11 @@ app.register_blueprint(waterwall_bp)
 
 # 确保必要目录与数据库结构就绪
 ensure_dirs()
+try:
+    from backend.mitm_proxy import recover_stale_system_proxy
+    recover_stale_system_proxy()
+except Exception as _proxy_rec_ex:
+    print(f"[Proxy] 启动代理残留恢复跳过: {_proxy_rec_ex}")
 
 # 账号池旧数据迁移与会话激活保活线程
 from backend.account_pool import migrate_legacy_config, start_session_keepalive_thread
@@ -149,7 +154,33 @@ def save_settings():
     data = request.get_json() or {}
     settings = _get()
     settings.update(data)
+    if "rss_interval_schedules_enabled" in data:
+        settings["rss_interval_schedules_enabled"] = bool(settings.get("rss_interval_schedules_enabled"))
+    if "rss_interval_schedules" in data:
+        try:
+            from backend.rss_scheduler import rss_scheduler
+            settings["rss_interval_schedules"] = rss_scheduler.normalize_interval_schedules(
+                settings.get("rss_interval_schedules")
+            )
+        except Exception:
+            pass
     _save(settings)
+    if any(
+        k in data
+        for k in (
+            "rss_interval_schedules_enabled",
+            "rss_interval_schedules",
+            "rss_start_hour",
+            "rss_start_minute",
+            "rss_end_hour",
+            "rss_end_minute",
+        )
+    ):
+        try:
+            from backend.rss_scheduler import rss_scheduler
+            rss_scheduler.recalculate_schedules()
+        except Exception:
+            pass
     return jsonify({"message": "设置已保存"})
 
 

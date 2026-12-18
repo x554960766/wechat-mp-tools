@@ -601,7 +601,14 @@ def rss_subscribe(fakeid):
     from backend.rss_scheduler import rss_scheduler
     data = request.get_json(silent=True) or {}
     interval = data.get("interval_minutes", 60)
-    sub = rss_scheduler.add_subscription(fakeid, interval_minutes=interval)
+    schedule_enabled = data["schedule_enabled"] if "schedule_enabled" in data else None
+    interval_schedules = data["interval_schedules"] if "interval_schedules" in data else None
+    sub = rss_scheduler.add_subscription(
+        fakeid,
+        interval_minutes=interval,
+        schedule_enabled=schedule_enabled,
+        interval_schedules=interval_schedules,
+    )
     if not sub:
         return jsonify({"error": "添加订阅失败，请确认公众号已收藏"}), 400
     return jsonify({"message": "已启用 RSS 自动抓取", "subscription": sub})

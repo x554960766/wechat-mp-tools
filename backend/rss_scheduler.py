@@ -4,6 +4,7 @@ RSS 自动订阅调度模块
 """
 
 import time
+import datetime
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -49,6 +50,7 @@ class RssScheduler:
         self._thread = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()          # 保护 rss_subscriptions.json
+        self._articles_lock = threading.Lock() # 保护 rss_articles.json
         self._history_lock = threading.Lock()  # 保护 DOWNLOAD_HISTORY_FILE 读改写
         self._executor = ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS, thread_name_prefix="rss-fetch")
         self._fetching: set[str] = set()       # 正在抓取中的 fakeid，防重复提交
@@ -84,7 +86,14 @@ class RssScheduler:
                 return sub
         return None
 
-    def subscribe(self, fakeid: str, nickname: str = "", interval_minutes: int = 60) -> dict:
+    def subscribe(
+        self,
+        fakeid: str,
+        nickname: str = "",
+        interval_minutes: int = 60,
+        schedule_enabled: bool | None = None,
+        interval_schedules: list | None = None,
+    ) -> dict:
         with self._lock:
             interval_minutes = self._normalize_interval_minutes(interval_minutes)
             subs = self.get_subscriptions()
@@ -111,18 +120,40 @@ class RssScheduler:
             for sub in subs:
                 if sub.get("fakeid") == fakeid:
                     old_interval = self._normalize_interval_minutes(sub.get("interval_minutes", 60))
+                    old_sched_enabled = bool(sub.get("schedule_enabled", False))
+                    old_schedules = self.normalize_interval_schedules(sub.get("interval_schedules"))
+                    new_sched_enabled = old_sched_enabled if schedule_enabled is None else bool(schedule_enabled)
+                    new_schedules = (
+                        old_schedules
+                        if interval_schedules is None
+                        else self.normalize_interval_schedules(interval_schedules)
+                    )
+
                     sub["nickname"] = nickname
                     sub["interval_minutes"] = interval_minutes
+                    sub["schedule_enabled"] = new_sched_enabled
+                    sub["interval_schedules"] = new_schedules
                     sub["enabled"] = True
-                    if old_interval != interval_minutes or not self._safe_float(sub.get("next_fetch_time"), 0):
+                    if (
+                        old_interval != interval_minutes
+                        or old_sched_enabled != new_sched_enabled
+                        or old_schedules != new_schedules
+                        or not self._safe_float(sub.get("next_fetch_time"), 0)
+                    ):
                         self._schedule_next_fetch(sub)
                     self._save_subscriptions(subs)
-                    return sub
+                    return self._enrich_subscription(dict(sub))
 
             new_sub = {
                 "fakeid": fakeid,
                 "nickname": nickname,
                 "interval_minutes": interval_minutes,
+                "schedule_enabled": bool(schedule_enabled) if schedule_enabled is not None else False,
+                "interval_schedules": (
+                    self.normalize_interval_schedules(interval_schedules)
+                    if interval_schedules is not None
+                    else []
+                ),
                 "enabled": True,
                 "last_fetch_time": 0,
                 "last_fetch_count": 0,
@@ -139,7 +170,7 @@ class RssScheduler:
             self._schedule_next_fetch(new_sub)
             subs.append(new_sub)
             self._save_subscriptions(subs)
-            return new_sub
+            return self._enrich_subscription(dict(new_sub))
 
     def unsubscribe(self, fakeid: str) -> bool:
         with self._lock:
@@ -152,20 +183,35 @@ class RssScheduler:
 
     # ── 别名兼容方法 ───────────────────────────────────────
 
-    def add_subscription(self, fakeid: str, nickname: str = "", interval_minutes: int = 60) -> dict:
-        return self.subscribe(fakeid, nickname, interval_minutes)
+    def add_subscription(
+        self,
+        fakeid: str,
+        nickname: str = "",
+        interval_minutes: int = 60,
+        schedule_enabled: bool | None = None,
+        interval_schedules: list | None = None,
+    ) -> dict:
+        return self.subscribe(
+            fakeid,
+            nickname,
+            interval_minutes,
+            schedule_enabled=schedule_enabled,
+            interval_schedules=interval_schedules,
+        )
 
     def remove_subscription(self, fakeid: str) -> bool:
         return self.unsubscribe(fakeid)
 
     def list_subscriptions(self) -> dict:
-        from backend.config import load_json as _load_json, DOWNLOAD_HISTORY_FILE
+        from backend.config import load_json as _load_json, DOWNLOAD_HISTORY_FILE, get_settings
         subs = self.get_subscriptions()
         history = _load_json(DOWNLOAD_HISTORY_FILE, [])
+        settings = get_settings()
         for sub in subs:
             nick = sub.get("nickname", "")
             sub["pending_upload_count"] = self.count_pending(history, nick)
             sub["quarantined_count"] = self.count_quarantined(history, nick)
+            self._enrich_subscription(sub, settings=settings)
         return {"subscriptions": subs}
 
     def force_upload_account(self, fakeid: str) -> dict:
@@ -180,13 +226,15 @@ class RssScheduler:
     # ── 文章存储 ──────────────────────────────────────────
 
     def get_articles(self, nickname: str) -> list:
-        all_articles = load_json(RSS_ARTICLES_FILE, {})
-        return all_articles.get(nickname, [])
+        with self._articles_lock:
+            all_articles = load_json(RSS_ARTICLES_FILE, {})
+            return all_articles.get(nickname, [])
 
     def _save_articles(self, nickname: str, articles: list):
-        all_articles = load_json(RSS_ARTICLES_FILE, {})
-        all_articles[nickname] = articles[:MAX_ARTICLES_PER_ACCOUNT]
-        save_json(RSS_ARTICLES_FILE, all_articles)
+        with self._articles_lock:
+            all_articles = load_json(RSS_ARTICLES_FILE, {})
+            all_articles[nickname] = articles[:MAX_ARTICLES_PER_ACCOUNT]
+            save_json(RSS_ARTICLES_FILE, all_articles)
 
     # ── 新文章上传 ────────────────────────────────────────
 
@@ -612,10 +660,15 @@ class RssScheduler:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _is_short_wechat_url(norm_link: str) -> bool:
+        return bool(norm_link and norm_link.startswith("https://mp.weixin.qq.com/s/") and "?" not in norm_link)
+
     def _fetch_for_account(self, sub: dict):
         """为单个订阅抓取最新文章并执行离线下载（由线程池调度）"""
         from backend.articles import _fetch_articles_page
         from backend.downloader import download_single_article
+        from backend.request_profile import sleep_throttled
         from backend.config import load_json, save_json, DOWNLOAD_HISTORY_FILE, OUTPUT_DIR, get_settings
         import random
 
@@ -623,6 +676,7 @@ class RssScheduler:
         nickname = sub["nickname"]
 
         last_error = None
+        list_fetch_failed = False
         new_count = 0
         total_articles = sub.get("total_articles", 0)
         upload_result = None
@@ -633,48 +687,74 @@ class RssScheduler:
         try:
             existing = self.get_articles(nickname)
             existing_links = {normalize_wechat_url(a.get("link")) for a in existing if a.get("link")}
-            
-            # 加载历史记录，用于归一化链接去重和 (账号, 标题) 双重兜底去重（仅针对已成功下载的记录去重，失败记录允许重新尝试下载）
+
+            # 加载历史记录，用于归一化链接去重；旧长链接历史仍保留 (账号, 标题) 兜底去重，
+            # 新版标准短链接以归一化链接为准，避免同一天同标题的不同文章被误判为重复
             history = load_json(DOWNLOAD_HISTORY_FILE, [])
-            history_links = {normalize_wechat_url(item.get("link")) for item in history if isinstance(item, dict) and item.get("link") and item.get("success")}
-            history_titles = {(item.get("account"), item.get("title")) for item in history if isinstance(item, dict) and item.get("account") and item.get("title") and item.get("success")}
+            history_links = set()
+            history_titles = set()
+            history_legacy_titles = set()
+            for item in history:
+                if not isinstance(item, dict) or not item.get("success"):
+                    continue
+                h_link = normalize_wechat_url(item.get("link")) if item.get("link") else ""
+                h_acc = item.get("account")
+                h_title = item.get("title")
+                if h_link:
+                    history_links.add(h_link)
+                if h_acc and h_title:
+                    history_titles.add((h_acc, h_title))
+                    if not self._is_short_wechat_url(h_link):
+                        history_legacy_titles.add((h_acc, h_title))
 
             new_articles = []
             begin = 0
             count = 10
             max_pages = 5 # 限制最大翻页数，防死循环
-            
+
             try:
                 for page_idx in range(max_pages):
-                    res = _fetch_articles_page(fakeid, begin=begin, count=count, account_name=nickname)
-                    page_articles, _total = res[0], res[1]
+                    res = _fetch_articles_page(
+                        fakeid,
+                        begin=begin,
+                        count=count,
+                        account_name=nickname,
+                        allow_cover_fallback=False,
+                        wait_on_rate_limit=True,
+                    )
+                    page_articles, _total, can_continue = res[0], res[1], res[2]
                     if not page_articles:
                         break
-                    
-                    has_old_article = False
+
+                    dup_count = 0
+                    last_is_dup = False
                     for art in page_articles:
                         link = art.get("link", "")
                         title = art.get("title", "")
                         norm_link = normalize_wechat_url(link)
-                        
-                        # 查重：若规范化 URL 在 RSS/历史记录中，或者 (公众号, 标题) 已存在，均判定为老文章
-                        is_duplicate = (
-                            (norm_link and (norm_link in existing_links or norm_link in history_links))
-                            or ((nickname, title) in history_titles)
-                        )
+
+                        if norm_link and (norm_link in existing_links or norm_link in history_links):
+                            is_duplicate = True
+                        elif not self._is_short_wechat_url(norm_link):
+                            is_duplicate = bool(title and (nickname, title) in history_titles)
+                        else:
+                            is_duplicate = bool(title and (nickname, title) in history_legacy_titles)
+
+                        last_is_dup = is_duplicate
                         if is_duplicate:
-                            has_old_article = True
+                            dup_count += 1
                         else:
                             new_articles.append(art)
                             if norm_link:
                                 existing_links.add(norm_link)
-                            if title:
+                            if title and not self._is_short_wechat_url(norm_link):
                                 history_titles.add((nickname, title))
-                    
-                    # 如果当前页中包含了已有的老文章，或者新文章总数已经满足，或者返回的文章长度小于请求数，或者已抓完总数
-                    if has_old_article or len(page_articles) < count or (begin + len(page_articles) >= _total):
+
+                    # 仅当上游无更多、或本页末尾已是已抓文章、或本页已有 >=2 篇已抓文章时停止翻页；
+                    # 不因 len(page_articles) < count 而提前结束（WeRead 推送按次计页且单日多篇很常见）
+                    if not can_continue or (dup_count > 0 and (last_is_dup or dup_count >= 2)):
                         break
-                    
+
                     begin += count
                     # 翻页间稍作延时，避免被微信风控
                     time.sleep(random.uniform(2.0, 4.5))
@@ -697,6 +777,7 @@ class RssScheduler:
                             continue
 
                         norm_link = normalize_wechat_url(link)
+                        review_id = art.get("id") or ""
 
                         # 尝试下载
                         success = False
@@ -706,7 +787,7 @@ class RssScheduler:
 
                         for attempt in range(1, max_retries + 1):
                             try:
-                                result = download_single_article(link, out_dir, title)
+                                result = download_single_article(link, out_dir, title, review_id=review_id)
                                 if result.get("success"):
                                     success = True
                                     downloaded_path = result.get("path")
@@ -721,7 +802,12 @@ class RssScheduler:
                         for item in history:
                             if isinstance(item, dict):
                                 item_link = normalize_wechat_url(item.get("link", ""))
-                                if (norm_link and item_link == norm_link) or (item.get("account") == nickname and item.get("title") == title):
+                                same_link = bool(norm_link and item_link == norm_link)
+                                same_legacy_title = (
+                                    not self._is_short_wechat_url(norm_link)
+                                    or not self._is_short_wechat_url(item_link)
+                                ) and bool(title and item.get("account") == nickname and item.get("title") == title)
+                                if same_link or same_legacy_title:
                                     existing_history_item = item
                                     break
 
@@ -757,7 +843,7 @@ class RssScheduler:
                             history.append(existing_history_item)
                             if norm_link:
                                 history_links.add(norm_link)
-                            if title:
+                            if title and not self._is_short_wechat_url(norm_link):
                                 history_titles.add((nickname, title))
 
                         # 仅在下载成功，或该失败是永久性失败（如作者已删除/内容被屏蔽）时，才加入到订阅缓存列表中（防止重复重试）
@@ -774,14 +860,16 @@ class RssScheduler:
                             existing.insert(0, rss_item)
                             new_count += 1
 
-                        # 避免抓取频率过快，加入延迟
+                        # 避免抓取频率过快，加入长尾随机抖动延迟
                         if i < len(new_articles) - 1:
-                            time.sleep(delay)
+                            sleep_throttled(max(1.0, delay) + 0.5, min_delay=1.0)
 
             except PermissionError as e:
+                list_fetch_failed = True
                 last_error = "登录已过期"
                 logger.warning("RSS 抓取跳过 [%s]: 登录已过期", nickname)
             except Exception as e:
+                list_fetch_failed = True
                 last_error = str(e)
                 logger.warning("RSS 抓取失败 [%s]: %s", nickname, e)
 
@@ -836,7 +924,15 @@ class RssScheduler:
                     s["last_fetch_count"] = new_count
                     s["last_error"] = last_error
                     s["total_articles"] = total_articles
-                    self._schedule_next_fetch(s, now)
+                    if list_fetch_failed:
+                        eff_interval = self.get_effective_interval_info(s).get("interval_minutes", 60)
+                        retry_min = min(eff_interval, 10)
+                        retry_low = max(3, retry_min // 2)
+                        retry_high = max(5, retry_min)
+                        s["next_fetch_time"] = now + random.randint(retry_low * 60, retry_high * 60)
+                        s["scheduled_interval_minutes"] = eff_interval
+                    else:
+                        self._schedule_next_fetch(s, now)
                     if upload_result:
                         if upload_result.get("attempted", False):
                             s["last_upload_time"] = time.time()
@@ -901,17 +997,216 @@ class RssScheduler:
     @classmethod
     def _get_interval_range_minutes(cls, interval_minutes: int) -> tuple[int, int]:
         interval = cls._normalize_interval_minutes(interval_minutes)
-        if interval == 60 or interval <= 1:
-            # 默认：1小时 到 1.5小时（60 到 90 分钟）随机
-            return 60, 90
         jitter = max(1, round(interval * 0.25))
         return max(1, interval - jitter), interval + jitter
 
-    def _schedule_next_fetch(self, sub: dict, start_time: float | None = None) -> float:
-        min_minutes, max_minutes = self._get_interval_range_minutes(sub.get("interval_minutes", 60))
-        next_fetch_time = (start_time or time.time()) + random.randint(min_minutes * 60, max_minutes * 60)
-        sub["next_fetch_time"] = next_fetch_time
-        return next_fetch_time
+    @classmethod
+    def _parse_hhmm(cls, value, allow_24: bool = False) -> int | None:
+        if not isinstance(value, str):
+            return None
+        s = value.strip()
+        if ":" not in s:
+            return None
+        parts = s.split(":", 1)
+        if len(parts) != 2:
+            return None
+        try:
+            hh = int(parts[0])
+            mm = int(parts[1])
+        except ValueError:
+            return None
+        if allow_24 and hh == 24 and mm == 0:
+            return 1440
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh * 60 + mm
+        return None
+
+    @classmethod
+    def _format_hhmm(cls, minutes: int) -> str:
+        if minutes == 1440:
+            return "24:00"
+        minutes = max(0, min(1439, int(minutes)))
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    @classmethod
+    def normalize_interval_schedules(cls, raw) -> list[dict]:
+        """校验并规范化分时段抓取规则列表: [{start, end, interval_minutes}]"""
+        if not isinstance(raw, list):
+            return []
+        normalized = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            start_m = cls._parse_hhmm(item.get("start"), allow_24=False)
+            end_m = cls._parse_hhmm(item.get("end"), allow_24=True)
+            if start_m is None or end_m is None or start_m == end_m:
+                continue
+            interval_m = cls._normalize_interval_minutes(item.get("interval_minutes", 60))
+            normalized.append({
+                "start": cls._format_hhmm(start_m),
+                "end": cls._format_hhmm(end_m),
+                "interval_minutes": interval_m,
+            })
+            if len(normalized) >= 12:
+                break
+        return normalized
+
+    @classmethod
+    def _match_schedule_slot(cls, schedules: list[dict], now_dt: datetime.datetime) -> dict | None:
+        cur = now_dt.hour * 60 + now_dt.minute
+        for rule in schedules:
+            s = cls._parse_hhmm(rule.get("start"), allow_24=False)
+            e = cls._parse_hhmm(rule.get("end"), allow_24=True)
+            if s is None or e is None or s == e:
+                continue
+            matched = (s <= cur < e) if s < e else (cur >= s or cur < e)
+            if matched:
+                return dict(rule)
+        return None
+
+    def get_effective_interval_info(
+        self,
+        sub: dict,
+        now_dt: datetime.datetime | None = None,
+        settings: dict | None = None,
+    ) -> dict:
+        """按优先级解析当前时刻生效的抓取间隔: 单订阅分时段 > 全局分时段 > 默认间隔"""
+        from backend.config import get_settings
+
+        dt = now_dt or datetime.datetime.now()
+        default_interval = self._normalize_interval_minutes(sub.get("interval_minutes", 60))
+
+        if sub.get("schedule_enabled"):
+            sub_schedules = self.normalize_interval_schedules(sub.get("interval_schedules"))
+            slot = self._match_schedule_slot(sub_schedules, dt) if sub_schedules else None
+            if slot:
+                return {
+                    "interval_minutes": self._normalize_interval_minutes(slot["interval_minutes"]),
+                    "source": "subscription",
+                    "slot": slot,
+                    "schedules": sub_schedules,
+                }
+            return {
+                "interval_minutes": default_interval,
+                "source": "default",
+                "slot": None,
+                "schedules": sub_schedules,
+            }
+
+        cfg = settings if settings is not None else get_settings()
+        if cfg.get("rss_interval_schedules_enabled"):
+            global_schedules = self.normalize_interval_schedules(cfg.get("rss_interval_schedules"))
+            slot = self._match_schedule_slot(global_schedules, dt) if global_schedules else None
+            if slot:
+                return {
+                    "interval_minutes": self._normalize_interval_minutes(slot["interval_minutes"]),
+                    "source": "global",
+                    "slot": slot,
+                    "schedules": global_schedules,
+                }
+            return {
+                "interval_minutes": default_interval,
+                "source": "default",
+                "slot": None,
+                "schedules": global_schedules,
+            }
+
+        return {
+            "interval_minutes": default_interval,
+            "source": "default",
+            "slot": None,
+            "schedules": [],
+        }
+
+    def _enrich_subscription(
+        self,
+        sub: dict,
+        now_dt: datetime.datetime | None = None,
+        settings: dict | None = None,
+    ) -> dict:
+        sub["schedule_enabled"] = bool(sub.get("schedule_enabled", False))
+        sub["interval_schedules"] = self.normalize_interval_schedules(sub.get("interval_schedules"))
+        info = self.get_effective_interval_info(sub, now_dt=now_dt, settings=settings)
+        sub["effective_interval_minutes"] = info["interval_minutes"]
+        sub["effective_schedule_source"] = info["source"]
+        sub["effective_schedule_slot"] = info["slot"]
+        return sub
+
+    def _clamp_candidate_to_faster_boundary(
+        self,
+        sub: dict,
+        base_ts: float,
+        base_dt: datetime.datetime,
+        candidate_ts: float,
+        cur_interval: int,
+        schedules: list[dict],
+        settings: dict | None = None,
+    ) -> float:
+        if not schedules or candidate_ts <= base_ts:
+            return candidate_ts
+        day_midnight = base_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        marks = set()
+        for rule in schedules:
+            s = self._parse_hhmm(rule.get("start"), allow_24=False)
+            e = self._parse_hhmm(rule.get("end"), allow_24=True)
+            if s is not None:
+                marks.add(s)
+            if e is not None:
+                marks.add(e % 1440)
+        if not marks:
+            return candidate_ts
+
+        total_days = max(1, int((candidate_ts - base_ts) // 86400) + 2)
+        boundaries = []
+        for day_offset in range(total_days + 1):
+            day_start = day_midnight + datetime.timedelta(days=day_offset)
+            for m in marks:
+                b_dt = day_start + datetime.timedelta(minutes=m)
+                b_ts = b_dt.timestamp()
+                if base_ts < b_ts < candidate_ts:
+                    boundaries.append((b_ts, b_dt))
+        boundaries.sort(key=lambda item: item[0])
+
+        for b_ts, b_dt in boundaries:
+            next_info = self.get_effective_interval_info(sub, b_dt, settings=settings)
+            next_interval = next_info["interval_minutes"]
+            if next_interval < cur_interval:
+                n_min_m, n_max_m = self._get_interval_range_minutes(next_interval)
+                fast_from_base = base_ts + random.randint(n_min_m * 60, n_max_m * 60)
+                stagger_at_boundary = b_ts + random.randint(0, min(120, n_min_m * 60))
+                return min(candidate_ts, max(stagger_at_boundary, fast_from_base))
+        return candidate_ts
+
+    def _schedule_next_fetch(
+        self,
+        sub: dict,
+        start_time: float | None = None,
+        now_dt: datetime.datetime | None = None,
+        settings: dict | None = None,
+    ) -> float:
+        if start_time is not None:
+            base_ts = float(start_time)
+            base_dt = now_dt or datetime.datetime.fromtimestamp(base_ts)
+        else:
+            base_dt = now_dt or datetime.datetime.now()
+            base_ts = base_dt.timestamp()
+
+        info = self.get_effective_interval_info(sub, base_dt, settings=settings)
+        cur_interval = info["interval_minutes"]
+        min_minutes, max_minutes = self._get_interval_range_minutes(cur_interval)
+        candidate_ts = base_ts + random.randint(min_minutes * 60, max_minutes * 60)
+        candidate_ts = self._clamp_candidate_to_faster_boundary(
+            sub,
+            base_ts,
+            base_dt,
+            candidate_ts,
+            cur_interval,
+            info["schedules"],
+            settings=settings,
+        )
+        sub["next_fetch_time"] = candidate_ts
+        sub["scheduled_interval_minutes"] = cur_interval
+        return candidate_ts
 
     def _ensure_next_fetch_time(self, sub: dict, now: float) -> bool:
         if self._safe_float(sub.get("next_fetch_time"), 0) > 0:
@@ -921,32 +1216,92 @@ class RssScheduler:
         self._schedule_next_fetch(sub, last_fetch or now)
         return True
 
-    def _get_fetch_window_minutes(self) -> tuple[int, int]:
+    def _apply_effective_schedule_if_changed(
+        self,
+        sub: dict,
+        now: float,
+        now_dt: datetime.datetime,
+        settings: dict,
+    ) -> bool:
+        info = self.get_effective_interval_info(sub, now_dt, settings=settings)
+        cur_interval = info["interval_minutes"]
+        if (
+            sub.get("scheduled_interval_minutes") == cur_interval
+            and self._safe_float(sub.get("next_fetch_time"), 0) > 0
+        ):
+            return False
+
+        last_fetch = self._safe_float(sub.get("last_fetch_time"), 0)
+        if last_fetch > 0:
+            min_minutes, max_minutes = self._get_interval_range_minutes(cur_interval)
+            min_s = min_minutes * 60
+            max_s = max_minutes * 60
+            target = last_fetch + random.randint(min_s, max_s)
+            if target <= now:
+                target = now + random.randint(0, min(120, min_s))
+            else:
+                target = self._clamp_candidate_to_faster_boundary(
+                    sub,
+                    now,
+                    now_dt,
+                    target,
+                    cur_interval,
+                    info["schedules"],
+                    settings=settings,
+                )
+            sub["next_fetch_time"] = target
+            sub["scheduled_interval_minutes"] = cur_interval
+        else:
+            self._schedule_next_fetch(sub, now, now_dt=now_dt, settings=settings)
+        return True
+
+    def recalculate_schedules(self):
+        """系统设置更新后，立即重算所有已启用订阅的下次抓取时间。"""
         from backend.config import get_settings
 
         settings = get_settings()
-        start_hour = max(0, min(23, self._safe_int(settings.get("rss_start_hour", 0), 0)))
-        start_minute = max(0, min(59, self._safe_int(settings.get("rss_start_minute", 0), 0)))
-        end_hour = max(0, min(24, self._safe_int(settings.get("rss_end_hour", 24), 24)))
-        end_minute = 0 if end_hour == 24 else max(0, min(59, self._safe_int(settings.get("rss_end_minute", 0), 0)))
+        now = time.time()
+        now_dt = datetime.datetime.now()
+        with self._lock:
+            subs = self.get_subscriptions()
+            changed = False
+            for sub in subs:
+                if not sub.get("enabled"):
+                    continue
+                sub["scheduled_interval_minutes"] = None
+                if self._apply_effective_schedule_if_changed(sub, now, now_dt, settings):
+                    changed = True
+            if changed:
+                self._save_subscriptions(subs)
+
+    def _get_fetch_window_minutes(self, settings: dict | None = None) -> tuple[int, int]:
+        from backend.config import get_settings
+
+        cfg = settings if settings is not None else get_settings()
+        start_hour = max(0, min(23, self._safe_int(cfg.get("rss_start_hour", 0), 0)))
+        start_minute = max(0, min(59, self._safe_int(cfg.get("rss_start_minute", 0), 0)))
+        end_hour = max(0, min(24, self._safe_int(cfg.get("rss_end_hour", 24), 24)))
+        end_minute = 0 if end_hour == 24 else max(0, min(59, self._safe_int(cfg.get("rss_end_minute", 0), 0)))
         return start_hour * 60 + start_minute, end_hour * 60 + end_minute
 
-    def is_in_fetch_window(self, now=None) -> bool:
-        import datetime
-
+    def is_in_fetch_window(self, now=None, settings: dict | None = None) -> bool:
         current = now or datetime.datetime.now()
-        start_minute, end_minute = self._get_fetch_window_minutes()
+        start_minute, end_minute = self._get_fetch_window_minutes(settings=settings)
         current_minute = current.hour * 60 + current.minute
 
         if start_minute <= end_minute:
             return start_minute <= current_minute < end_minute
         return current_minute >= start_minute or current_minute < end_minute
 
-    def _tick(self):
-        if not self.is_in_fetch_window():
+    def _tick(self, now_ts: float | None = None, now_dt: datetime.datetime | None = None):
+        from backend.config import get_settings
+
+        settings = get_settings()
+        current_dt = now_dt or (datetime.datetime.fromtimestamp(now_ts) if now_ts is not None else datetime.datetime.now())
+        if not self.is_in_fetch_window(current_dt, settings=settings):
             return
 
-        now = time.time()
+        now = float(now_ts) if now_ts is not None else time.time()
         due_subs = []
 
         with self._lock:
@@ -960,6 +1315,9 @@ class RssScheduler:
                 interval_minutes = self._normalize_interval_minutes(sub.get("interval_minutes", 60))
                 if sub.get("interval_minutes") != interval_minutes:
                     sub["interval_minutes"] = interval_minutes
+                    changed = True
+
+                if self._apply_effective_schedule_if_changed(sub, now, current_dt, settings):
                     changed = True
 
                 if self._ensure_next_fetch_time(sub, now):

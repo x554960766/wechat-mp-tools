@@ -216,11 +216,16 @@ var WXU = (() => {
         nonce_id: feed.objectNonceId,
         cover_url: media.coverUrl || "",
         title: title,
+        createtime: feed.createtime,
         files: mediaList,
         bgm: format_bgm(feed),
         url: "",
         key: 0,
         spec: [],
+        like_count: feed.likeCount || 0,
+        comment_count: feed.commentCount || 0,
+        forward_count: feed.forwardCount || 0,
+        fav_count: feed.favCount || 0,
         contact: {
           id: contactInfo.username || "",
           avatar_url: contactInfo.headUrl || "",
@@ -245,6 +250,13 @@ var WXU = (() => {
         spec: media.spec || [],
         size: media.fileSize,
         duration: media.videoPlayLen,
+        width: media.width || 0,
+        height: media.height || 0,
+        like_count: feed.likeCount || 0,
+        comment_count: feed.commentCount || 0,
+        forward_count: feed.forwardCount || 0,
+        fav_count: feed.favCount || 0,
+        location: (feed.objectDesc && feed.objectDesc.location && (feed.objectDesc.location.poiName || feed.objectDesc.location.city)) || "",
         contact: {
           id: contactInfo.username || "",
           avatar_url: contactInfo.headUrl || "",
@@ -802,6 +814,48 @@ var WXU = (() => {
   WXE.onUtilsLoaded((methods) => {
     Object.assign(WXAPI, methods);
   });
+
+  // 轻量页面连接心跳：上报 Web / LiteApp 模式及 API 就绪数，供同步助手界面诊断
+  var __wx_hb_info = { username: "", nickname: "" };
+  WXE.onInit((data) => {
+    if (data && data.mainFinderUsername) __wx_hb_info.username = data.mainFinderUsername;
+    if (data && data.nickname) __wx_hb_info.nickname = data.nickname;
+    __wx_send_heartbeat();
+  });
+  WXE.onAPILoaded(() => {
+    __wx_send_heartbeat();
+  });
+  function __wx_send_heartbeat() {
+    try {
+      if (typeof fetch !== "function" || typeof window === "undefined" || !window.location) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      var readyCount =
+        Object.keys(WXAPI || {}).length +
+        Object.keys(WXAPI2 || {}).length +
+        Object.keys(WXAPI3 || {}).length +
+        Object.keys(WXAPI4 || {}).length;
+      var mode = window.location.origin === "https://liteapp.weixin.qq.com" ? "liteapp" : "web";
+      fetch(__wx_api_url("/__wx_channels_api/heartbeat"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: mode,
+          page: window.location.pathname || "",
+          url: String(window.location.href || "").slice(0, 280),
+          api_ready: typeof WXAPI.finderGetCommentDetail === "function" || typeof WXAPI.finderUserPage === "function",
+          ready_apis: readyCount,
+          username: __wx_hb_info.username || "",
+          nickname: __wx_hb_info.nickname || "",
+        }),
+      }).catch(() => {});
+    } catch (_) {}
+  }
+  if (typeof setInterval === "function" && typeof window !== "undefined") {
+    var __wx_hb_timer = setInterval(__wx_send_heartbeat, 20000);
+    if (__wx_hb_timer && typeof __wx_hb_timer.unref === "function") {
+      __wx_hb_timer.unref();
+    }
+  }
   return {
     ...WXE,
     get API() {

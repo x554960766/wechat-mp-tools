@@ -222,6 +222,23 @@ class AccountPool:
         """所有微信读书账号对各公众号均为通用读取，直接调用 acquire()"""
         return self.acquire()
 
+    def has_other_active_account(self, exclude_ids=None) -> bool:
+        """检查账号池中是否还有除 exclude_ids 之外可立即使用的活跃账号（或已过冷却期的账号）。"""
+        excluded = {str(x) for x in (exclude_ids or []) if x}
+        now = time.time()
+        with self._lock:
+            accounts = self._load()
+            for acc in accounts:
+                acc_id = str(acc.get("id") or "")
+                if acc_id and acc_id in excluded:
+                    continue
+                status = acc.get("status")
+                if status == "active":
+                    return True
+                if status == "cooldown" and now >= float(acc.get("cooldown_until") or 0):
+                    return True
+            return False
+
     # ── 状态上报与熔断 ────────────────────────────────
 
     def report(self, account_id: str, *, ret: int | None = None,

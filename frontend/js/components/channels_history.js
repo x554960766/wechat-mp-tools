@@ -13,7 +13,9 @@ const ChannelsHistoryPage = {
                         <h2 class="page-title">下载历史</h2>
                         <p class="page-description">查看和管理已成功下载的微信视频号短视频历史记录</p>
                     </div>
-                    <div class="btn-group" style="display: flex; gap: 8px;">
+                    <div class="btn-group" style="display: flex; gap: 8px; flex-wrap: wrap;">
+                        <button class="btn btn-secondary" onclick="ChannelsHistoryPage.exportHistory('csv')">📤 导出 CSV</button>
+                        <button class="btn btn-secondary" onclick="ChannelsHistoryPage.exportHistory('json')">📤 导出 JSON</button>
                         <button class="btn btn-secondary" onclick="ChannelsHistoryPage.openFolder()">
                             <svg viewBox="0 0 24 24" fill="none" style="width: 16px; height: 16px; margin-right: 6px;">
                                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -40,21 +42,27 @@ const ChannelsHistoryPage = {
 
             <div id="channels-downloads-container" class="animate-fade-in">
                 <!-- 统计卡片 -->
-                <div class="card" style="margin-bottom: var(--spacing-lg);">
-                    <div style="display: flex; gap: var(--spacing-2xl); padding: var(--spacing-md) 0;">
-                        <div>
-                            <span style="color: var(--text-muted); font-size: 0.85rem; display: block; margin-bottom: 4px;">已下载项目</span>
-                            <strong style="font-size: 1.8rem; color: var(--primary);" id="channels-dl-stat-count">0 个</strong>
-                        </div>
-                        <div style="border-left: 1px solid var(--border-color); padding-left: var(--spacing-2xl);">
-                            <span style="color: var(--text-muted); font-size: 0.85rem; display: block; margin-bottom: 4px;">视频文件</span>
-                            <strong style="font-size: 1.8rem; color: var(--text-primary);" id="channels-dl-stat-videos">0 个</strong>
-                        </div>
-                    </div>
+                <div class="ch-stats-row">
+                    <div class="ch-stat-card"><div class="ch-stat-label">已下载项目</div><div class="ch-stat-val" style="color: var(--primary);" id="channels-dl-stat-count">0 个</div></div>
+                    <div class="ch-stat-card"><div class="ch-stat-label">视频文件</div><div class="ch-stat-val" id="channels-dl-stat-videos">0 个</div></div>
+                    <div class="ch-stat-card"><div class="ch-stat-label">图文 / 音频 / 封面</div><div class="ch-stat-val" id="channels-dl-stat-others">0 个</div></div>
+                    <div class="ch-stat-card"><div class="ch-stat-label">累计大小</div><div class="ch-stat-val" id="channels-dl-stat-size">0 MB</div></div>
                 </div>
 
                 <!-- 历史记录表格 -->
                 <div class="card">
+                    <div class="ch-toolbar">
+                        <div class="ch-toolbar-group">
+                            <input type="text" id="channels-history-search" class="form-input" placeholder="搜索标题、作者或文件名..." style="width:240px;" oninput="ChannelsHistoryPage.renderHistory()">
+                            <select id="channels-history-type" class="form-select" style="width:120px;" onchange="ChannelsHistoryPage.renderHistory()">
+                                <option value="all">全部类型</option>
+                                <option value="视频">视频</option>
+                                <option value="图文">图文</option>
+                                <option value="音频">音频</option>
+                                <option value="封面">封面</option>
+                            </select>
+                        </div>
+                    </div>
                     <div id="channels-downloads-loading" style="text-align: center; padding: var(--spacing-2xl);">
                         <div class="spinner"></div>
                         <p style="margin-top: var(--spacing-md); color: var(--text-muted);">加载中...</p>
@@ -123,11 +131,28 @@ const ChannelsHistoryPage = {
 
         const total = this.history.length;
         const videos = this.history.filter(item => item.type === '视频').length;
+        const others = total - videos;
+        const totalBytes = this.history.reduce((acc, it) => acc + Number(it.size_bytes || 0), 0);
+        const totalSizeLabel = totalBytes >= 1024 * 1024 * 1024
+            ? `${(totalBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+            : `${(totalBytes / (1024 * 1024)).toFixed(1)} MB`;
 
         document.getElementById('channels-dl-stat-count').textContent = total + ' 个';
         document.getElementById('channels-dl-stat-videos').textContent = videos + ' 个';
+        const othersEl = document.getElementById('channels-dl-stat-others');
+        if (othersEl) othersEl.textContent = others + ' 个';
+        const sizeEl = document.getElementById('channels-dl-stat-size');
+        if (sizeEl) sizeEl.textContent = totalSizeLabel;
 
-        if (total === 0) {
+        const q = (document.getElementById('channels-history-search')?.value || '').trim().toLowerCase();
+        const typeFilter = document.getElementById('channels-history-type')?.value || 'all';
+        const filtered = this.history.map((item, idx) => ({ item, idx })).filter(({ item }) => {
+            if (typeFilter !== 'all' && item.type !== typeFilter) return false;
+            if (q && !`${item.title || ''} ${item.author || ''} ${item.path || ''}`.toLowerCase().includes(q)) return false;
+            return true;
+        });
+
+        if (filtered.length === 0) {
             empty.style.display = 'block';
             content.style.display = 'none';
             return;
@@ -136,22 +161,24 @@ const ChannelsHistoryPage = {
         empty.style.display = 'none';
         content.style.display = 'block';
 
-        tbody.innerHTML = this.history.map((item, index) => {
+        const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        tbody.innerHTML = filtered.map(({ item, idx: index }) => {
             const typeStyle = 'background: rgba(7, 193, 96, 0.1); color: var(--primary); padding: 4px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: 500;';
 
             return `
                 <tr style="border-bottom: 1px solid var(--border-color); vertical-align: middle; transition: background 0.2s;" onmouseenter="this.style.background='var(--bg-glass-hover)';" onmouseleave="this.style.background='transparent';">
                     <td style="padding: var(--spacing-md); max-width: 350px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                        <span style="font-weight: 500; color: var(--text-primary);" title="${item.title}">${item.title}</span>
+                        <div style="font-weight: 500; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis;" title="${esc(item.title)}">${esc(item.title)}</div>
+                        ${(item.author || item.resolution) ? `<div style="font-size:0.76rem;color:var(--text-muted);margin-top:2px;">${item.author ? `👤 ${esc(item.author)} ` : ''}${item.resolution ? `📐 ${esc(item.resolution)}` : ''}</div>` : ''}
                     </td>
                     <td style="padding: var(--spacing-md);">
-                        <span style="${typeStyle}">${item.type}</span>
+                        <span style="${typeStyle}">${esc(item.type)}</span>
                     </td>
                     <td style="padding: var(--spacing-md); color: var(--text-muted); font-size: 0.9rem;">
-                        ${item.size || '未知'}
+                        ${esc(item.size || '未知')}
                     </td>
                     <td style="padding: var(--spacing-md); color: var(--text-muted); font-size: 0.9rem;">
-                        ${item.time}
+                        ${esc(item.time)}
                     </td>
                     <td style="padding: var(--spacing-md); text-align: right; white-space: nowrap;">
                         <button class="btn btn-secondary btn-sm" onclick="ChannelsHistoryPage.openFile('${index}')" style="padding: 4px 10px; font-size: 0.85rem; margin-right: 4px;">
@@ -226,6 +253,15 @@ const ChannelsHistoryPage = {
 
     async refresh() {
         await this.loadHistory();
+    },
+
+    async exportHistory(format) {
+        try {
+            await API.channels.exportData({ scope: 'history', format });
+            Toast.success(`已导出下载历史 (${format.toUpperCase()})`);
+        } catch (err) {
+            Toast.error('导出失败: ' + err.message);
+        }
     },
 
     showLoading() {
