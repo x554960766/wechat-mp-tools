@@ -45,7 +45,8 @@ services:
       RSS_BASE_URL: ${RSS_BASE_URL:-}
       RSS_LOCAL_AVATAR: ${RSS_LOCAL_AVATAR:-1}
       RSS_AVATAR_FROM_ARTICLE: ${RSS_AVATAR_FROM_ARTICLE:-1}
-      # 可选：Web 管理后台访问密码（留空免密；设置后开启 HTTP Basic 认证，防公网未授权访问）
+      # 可选：首次启动时初始化 admin 的密码（不设则使用内置默认凭据 admin / xadmin999，登录后引导改密）
+      # 服务端部署内置完整登录体系（多用户 + admin/viewer 角色），首次启动自动创建 admin 账号
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       # 数据库存储引擎配置（默认 sqlite 零配置落盘至 ./data/wechat_tools.db）
       # 若连接外部或下方容器内 MySQL，设为 DB_TYPE=mysql

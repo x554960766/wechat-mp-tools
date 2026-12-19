@@ -83,7 +83,8 @@ DEFAULT_SETTINGS = {
     "rss_base_url": "",
     "rss_local_avatar": True,
     "rss_avatar_from_article": True,
-    "admin_password": os.environ.get("ADMIN_PASSWORD", ""),
+    # 管理后台密码已迁移至登录体系（backend/admin_auth.py，data/users.json），
+    # 不再作为明文设置项保存或通过接口返回。
     "weread_platform_url": WEREAD_PLATFORM_URL,
     # ── 数据库配置 ──────────────────────────────────────────
     "db_type": os.environ.get("DB_TYPE", "sqlite"),  # "sqlite", "mysql", "json"
@@ -166,7 +167,6 @@ def get_settings() -> dict:
     for s_key, env_key in [
         ("rss_base_url", "RSS_BASE_URL"),
         ("rss_token", "RSS_TOKEN"),
-        ("admin_password", "ADMIN_PASSWORD"),
     ]:
         if not settings.get(s_key) and os.environ.get(env_key):
             settings[s_key] = os.environ.get(env_key, "").strip()
@@ -185,11 +185,15 @@ def get_settings() -> dict:
             current_ok = False
         if not current_ok:
             settings["download_dir"] = env_dir or str(OUTPUT_DIR)
+    # 明文管理密码不再下发给前端（旧配置文件里的残留字段也不返回）
+    settings.pop("admin_password", None)
     return settings
 
 
 def save_settings(settings: dict):
-    """保存应用设置"""
+    """保存应用设置（丢弃已下线的明文 admin_password 字段）"""
+    settings = dict(settings or {})
+    settings.pop("admin_password", None)
     save_json(APP_SETTINGS_FILE, settings)
 
 
@@ -459,64 +463,6 @@ def normalize_wechat_url(url: str) -> str:
     except Exception:
         pass
     return url
-
-
-def init_admin_auth(app):
-    """可选的 Web 管理后台访问安全防护中间件。
-    当配置了 ADMIN_PASSWORD 环境变量或设置项时：
-    - 公开放行：/healthz 探针、/api/articles/rss（由 RSS_TOKEN 独立保护）、/api/articles/avatars/、/api/articles/serve-file/
-    - 其余所有管理路由和接口：必须通过 HTTP Basic Auth 或 Token 校验，否则返回 401 触发浏览器密码弹窗。
-    - 未配置 ADMIN_PASSWORD 时：保持原样，局域网/本机直接免密访问。
-    """
-    import hmac
-    from flask import request, Response
-
-    @app.before_request
-    def _check_admin_auth():
-        settings = get_settings()
-        admin_pass = str(settings.get("admin_password") or os.environ.get("ADMIN_PASSWORD", "")).strip()
-        if not admin_pass:
-            return None
-
-        if request.method == "OPTIONS":
-            return None
-
-        path = request.path
-
-        # 白名单放行路由
-        if (
-            path == "/healthz"
-            or path.startswith("/api/articles/rss")
-            or path.startswith("/api/articles/avatars/")
-            or path.startswith("/api/articles/serve-file/")
-        ):
-            return None
-
-        # 1. 优先校验 HTTP Basic Auth（用户名随意，密码等于 admin_password）
-        auth = request.authorization
-        if auth and auth.password and hmac.compare_digest(auth.password, admin_pass):
-            return None
-
-        # 2. 兼容 Bearer Token、URL 参数 ?auth=xxx 或 Cookie admin_auth=xxx
-        supplied = ""
-        auth_hdr = request.headers.get("Authorization", "")
-        if auth_hdr.lower().startswith("bearer "):
-            supplied = auth_hdr[7:].strip()
-        elif request.args.get("auth"):
-            supplied = request.args.get("auth", "").strip()
-        elif request.cookies.get("admin_auth"):
-            supplied = request.cookies.get("admin_auth", "").strip()
-
-        if supplied and hmac.compare_digest(supplied, admin_pass):
-            return None
-
-        return Response(
-            "需要管理员权限，请输入管理密码",
-            status=401,
-            headers={"WWW-Authenticate": 'Basic realm="Wechat Tools Admin", charset="UTF-8"'},
-            mimetype="text/plain; charset=utf-8",
-        )
-
 
 
 def get_default_wechat_ua() -> str:

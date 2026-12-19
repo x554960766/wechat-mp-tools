@@ -1,0 +1,422 @@
+/* ============================================================
+   管理面板登录：全屏登录遮罩（微信浅色主题，与主界面风格一致）
+   + 侧边栏用户信息块 + 用户管理卡片
+   ============================================================ */
+
+/* ── 登录遮罩 ──────────────────────────────────────────── */
+/* 登录发生在路由初始化之前，body 尚未挂上 wechat-theme，
+   因此这里固定使用主界面同款浅色变量，避免首屏落回深色主题 */
+.admin-login-mask {
+    --al-primary: #07c160;
+    --al-primary-dark: #10a65c;
+    --al-text: #1d1d1f;
+    --al-text-secondary: #515154;
+    --al-muted: #86868b;
+    --al-border: rgba(0, 0, 0, 0.08);
+    --al-input-border: rgba(0, 0, 0, 0.15);
+
+    position: fixed;
+    inset: 0;
+    z-index: 99999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    overflow-y: auto;
+    background:
+        radial-gradient(640px 360px at 50% 0%, rgba(7, 193, 96, 0.10), transparent 70%),
+        #f5f5f7;
+    font-family: var(--font-family);
+}
+
+.admin-login-card {
+    width: 100%;
+    max-width: 388px;
+    margin: auto;
+    padding: 34px 32px 30px;
+    background: #ffffff;
+    border: 1px solid var(--al-border);
+    border-radius: 20px;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.08), 0 2px 8px rgba(0, 0, 0, 0.03);
+    animation: adminLoginIn 0.28s ease;
+}
+
+@keyframes adminLoginIn {
+    from {
+        opacity: 0;
+        transform: translateY(8px) scale(0.985);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+/* ── 品牌区（与侧边栏 Logo 一致） ─────────────────────── */
+.admin-login-brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    margin-bottom: 26px;
+}
+
+.admin-login-logo {
+    width: 46px;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 12px;
+    color: #ffffff;
+    background: linear-gradient(135deg, var(--al-primary) 0%, var(--al-primary-dark) 100%);
+    border-radius: 13px;
+    box-shadow: 0 6px 16px rgba(7, 193, 96, 0.24);
+}
+
+.admin-login-logo svg {
+    width: 24px;
+    height: 24px;
+}
+
+.admin-login-title {
+    margin: 0;
+    font-size: 1.32rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--al-text);
+}
+
+.admin-login-subtitle {
+    margin: 5px 0 0;
+    font-size: 0.84rem;
+    color: var(--al-muted);
+}
+
+/* ── 表单（对齐主界面表单风格） ───────────────────────── */
+.admin-login-card .form-group {
+    margin-bottom: 16px;
+}
+
+.admin-login-card .form-label {
+    margin-bottom: 7px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--al-text-secondary);
+    letter-spacing: 0.01em;
+    text-transform: none;
+}
+
+.admin-login-card .form-input {
+    height: 44px;
+    padding: 0 14px;
+    background: #ffffff;
+    border: 1px solid var(--al-input-border);
+    border-radius: 12px;
+    color: var(--al-text);
+    font-size: 0.92rem;
+}
+
+.admin-login-card .form-input:focus {
+    border-color: var(--al-primary);
+    box-shadow: 0 0 0 3px rgba(7, 193, 96, 0.15);
+}
+
+.admin-login-card .form-input::placeholder {
+    color: #a1a1a6;
+}
+
+.admin-login-password {
+    position: relative;
+}
+
+.admin-login-password .form-input {
+    padding-right: 46px;
+}
+
+.admin-login-eye {
+    position: absolute;
+    top: 50%;
+    right: 5px;
+    transform: translateY(-50%);
+    width: 34px;
+    height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #a1a1a6;
+    cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease;
+}
+
+.admin-login-eye:hover {
+    color: var(--al-text-secondary);
+    background: #f5f5f7;
+}
+
+.admin-login-eye svg {
+    width: 18px;
+    height: 18px;
+}
+
+.admin-login-eye .icon-eye-off {
+    display: none;
+}
+
+.admin-login-eye[aria-pressed="true"] .icon-eye {
+    display: none;
+}
+
+.admin-login-eye[aria-pressed="true"] .icon-eye-off {
+    display: block;
+}
+
+/* ── 错误提示 / 提交按钮 ──────────────────────────────── */
+.admin-login-msg {
+    margin: 0 0 14px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    color: #d93025;
+    background: rgba(250, 81, 81, 0.08);
+    border: 1px solid rgba(250, 81, 81, 0.22);
+}
+
+.admin-login-submit {
+    width: 100%;
+    height: 44px;
+    margin-top: 4px;
+    padding: 0 16px;
+    border-radius: 12px;
+    font-size: 0.95rem;
+    font-weight: 600;
+    background: linear-gradient(135deg, var(--al-primary) 0%, var(--al-primary-dark) 100%);
+    color: #ffffff;
+    box-shadow: 0 4px 15px rgba(7, 193, 96, 0.2);
+}
+
+.admin-login-submit:hover {
+    box-shadow: 0 6px 20px rgba(7, 193, 96, 0.3);
+}
+
+.admin-login-submit[disabled] {
+    opacity: 0.72;
+}
+
+@media (max-width: 480px) {
+    .admin-login-mask {
+        padding: 16px;
+    }
+
+    .admin-login-card {
+        padding: 28px 22px 24px;
+        border-radius: 18px;
+    }
+}
+
+/* ── 侧边栏当前登录用户块 ─────────────────────────────── */
+#admin-user-box {
+    margin-top: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color, rgba(0, 0, 0, 0.08));
+}
+
+.admin-user-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.admin-user-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary, #1d1d1f);
+}
+
+.admin-user-name svg {
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+    color: var(--text-muted, #86868b);
+}
+
+.admin-user-name-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.admin-role-badge {
+    flex-shrink: 0;
+    font-size: 0.68rem;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+}
+
+.admin-role-badge.is-admin {
+    color: #07c160;
+    background: rgba(7, 193, 96, 0.12);
+}
+
+.admin-role-badge.is-viewer {
+    color: #8a8a8e;
+    background: rgba(142, 142, 147, 0.14);
+}
+
+.admin-user-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.admin-user-btn {
+    flex: 1;
+    padding: 5px 6px;
+    font-size: 0.74rem;
+    border-radius: 7px;
+    cursor: pointer;
+    color: var(--text-secondary, #515154);
+    background: transparent;
+    border: 1px solid var(--border-color, rgba(0, 0, 0, 0.1));
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.admin-user-btn:hover {
+    background: var(--bg-glass-hover, rgba(0, 0, 0, 0.04));
+    border-color: var(--border-hover, rgba(0, 0, 0, 0.16));
+}
+
+.admin-user-btn-danger:hover {
+    color: #d93025;
+    border-color: rgba(217, 48, 37, 0.35);
+    background: rgba(217, 48, 37, 0.06);
+}
+
+/* 默认密码警示条（侧边栏用户块内） */
+.admin-pwd-warn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 6px 8px;
+    border: 1px solid rgba(250, 140, 22, 0.28);
+    border-radius: 7px;
+    background: rgba(250, 140, 22, 0.08);
+    color: #b25e09;
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 1.35;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.admin-pwd-warn:hover {
+    background: rgba(250, 140, 22, 0.14);
+    border-color: rgba(250, 140, 22, 0.4);
+}
+
+.admin-pwd-warn svg {
+    flex-shrink: 0;
+    width: 13px;
+    height: 13px;
+}
+
+/* 修改默认密码引导弹窗 */
+.admin-pwd-guide {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 16px;
+    padding: 12px;
+    border-radius: 12px;
+    background: rgba(250, 140, 22, 0.08);
+    border: 1px solid rgba(250, 140, 22, 0.22);
+}
+
+.admin-pwd-guide-icon {
+    flex-shrink: 0;
+    width: 30px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 9px;
+    background: rgba(250, 140, 22, 0.16);
+    color: #d97a0c;
+}
+
+.admin-pwd-guide-icon svg {
+    width: 17px;
+    height: 17px;
+}
+
+.admin-pwd-guide-title {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: #8a4b06;
+}
+
+.admin-pwd-guide-desc {
+    margin: 4px 0 0;
+    font-size: 0.8rem;
+    line-height: 1.55;
+    color: #a0620f;
+}
+
+.admin-pwd-guide-tip {
+    margin: 8px 0 0;
+    font-size: 0.78rem;
+    line-height: 1.55;
+    color: var(--text-muted);
+}
+
+body.wechat-theme .admin-pwd-guide-tip {
+    color: #86868b;
+}
+
+/* ── 用户管理卡片 ─────────────────────────────────────── */
+.admin-users-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.86rem;
+}
+
+.admin-users-table th,
+.admin-users-table td {
+    padding: 10px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border-color, rgba(0, 0, 0, 0.08));
+    color: var(--text-primary, #1d1d1f);
+    vertical-align: middle;
+}
+
+.admin-users-table th {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-muted, #86868b);
+}
+
+.admin-users-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.admin-users-actions .btn {
+    padding: 4px 10px;
+    font-size: 0.78rem;
+    border-radius: 7px;
+}

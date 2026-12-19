@@ -39,7 +39,11 @@ from backend.account_pool_api import account_pool_bp
 from backend.accounts import accounts_bp
 from backend.articles import articles_bp
 from backend.auth import auth_bp
-from backend.config import APP_VERSION, ensure_dirs, get_settings, save_settings, init_admin_auth
+from backend.config import APP_VERSION, ensure_dirs, get_settings, save_settings
+from backend.admin_auth import init_admin_auth
+
+# 本入口固定用于服务端部署（Docker / NAS / VPS），强制启用管理面板登录
+os.environ.setdefault("WMP_SERVER_MODE", "1")
 from backend.proxy import proxy_bp
 
 ENABLED_MODULES = [

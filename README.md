@@ -138,7 +138,7 @@ docker compose up -d --build
 - `BIND_ADDR`：绑定地址（如需局域网或公网直接访问可设为 `0.0.0.0`，默认 `127.0.0.1` 配合 Nginx 反向代理）
 - `RSS_BASE_URL`：可选，反向代理时指定对外公开的 RSS 基准网址（前端复制订阅链接及 XML 导出的图片、链接将统一使用该域名）
 - `RSS_TOKEN`：可选，为 RSS 订阅源设置访问密钥（设置后需在订阅链接后附加 `?token=your_secret`）
-- `ADMIN_PASSWORD`：可选，Web 管理后台访问认证密码。若直接暴露公网，建议配置启用 HTTP Basic 密码保护（注：RSS 订阅不受此影响，继续由 `RSS_TOKEN` 独立保护）
+- `ADMIN_PASSWORD`：可选，首次启动时用于初始化 `admin` 账号的密码；留空则使用内置默认凭据 `admin` / `xadmin999`（登录页会自动预填，登录后会弹窗引导立即修改默认密码）。服务端部署内置登录体系（多用户 + 管理员/只读角色），访问管理后台必须先登录（注：RSS 订阅不受此限制，继续由 `RSS_TOKEN` 独立保护）
 - `DB_TYPE`：数据库引擎类型（`sqlite` 或 `mysql`，默认 `sqlite`）
 
 ### 5. 反向代理与公网安全最佳实践 (Lucky / Nginx / Caddy)
@@ -151,8 +151,9 @@ docker compose up -d --build
     2. `/api/articles/avatars/`（公众号头像静态资源）
     3. `/api/articles/serve-file/`（文章离线图片与 HTML 静态资源）
   - **管理后台完全留在内网**：根路径 `/`、账号管理、扫码登录等接口不配置公网转发，公网无法接触到后台管理，实现物理级网络隔离。
-- **方案 B：全量反代 + ADMIN_PASSWORD 防御纵深**
-  - 若反代了整个站点根路径，务必在 `.env` 或系统设置中配置强密码 `ADMIN_PASSWORD`。系统会自动拦截未授权的后台管理访问，外部 RSS 阅读器抓取则自动放行。
+- **方案 B：全量反代 + 管理登录防御纵深**
+  - 若反代了整个站点根路径，服务端部署形态已自动启用管理后台登录（多用户 + 角色权限，默认首次启动生成 `admin` 账号；`ADMIN_PASSWORD` 可用于指定初始密码）。登录后的会话 Cookie 支持滑动过期与吊销；外部 RSS 阅读器抓取继续走白名单放行。
+  - 忘记密码时可在容器内执行 `python -m backend.admin_auth reset-password admin` 重置并吊销其全部会话。
 
 ---
 

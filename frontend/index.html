@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="/css/wechat-theme.css">
     <link rel="stylesheet" href="/css/link-workspace.css">
     <link rel="stylesheet" href="/css/channels.css">
+    <link rel="stylesheet" href="/css/admin-auth.css">
     <!-- 腾讯防水墙 (TCaptcha) 官方验证 SDK -->
     <script src="https://captcha.gtimg.com/TCaptcha.js"></script>
 </head>
@@ -362,6 +363,8 @@
                     <div class="status-dot warning" id="bili-status-indicator" style="box-shadow: none;"></div>
                     <span class="status-text" id="bili-status-text" style="font-size: 0.8rem;">需要登录</span>
                 </div>
+                <!-- 管理面板当前登录用户（仅服务端登录模式显示） -->
+                <div id="admin-user-box" style="display: none;"></div>
                 <div class="sidebar-about" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-color); font-size: 0.75rem; text-align: center; color: var(--text-muted); display: flex; flex-direction: column; gap: 4px;">
                     <div id="version-display" style="cursor: pointer; position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" onclick="App.showUpdateModal()">
                         <span id="version-text">Media Tools v2.5.0</span>
@@ -395,11 +398,15 @@
         <div class="modal-dialog" id="modal-dialog"></div>
     </div>
 
+    <!-- 管理面板登录遮罩挂载点 -->
+    <div id="admin-login-root"></div>
+
     <!-- JS 模块 -->
     <script src="/js/utils/toast.js"></script>
     <script src="/js/utils/modal.js"></script>
     <script src="/js/utils/waterwall.js"></script>
     <script src="/js/api.js"></script>
+    <script src="/js/admin_auth.js"></script>
     <script src="/js/components/login.js"></script>
     <script src="/js/components/accounts.js"></script>
     <script src="/js/components/articles.js"></script>
@@ -413,6 +420,7 @@
     <script src="/js/components/channels_hub.js"></script>
     <script src="/js/components/proxy.js"></script>
     <script src="/js/components/settings.js"></script>
+    <script src="/js/components/admin_users.js"></script>
     <script src="/js/components/transcode.js"></script>
 
     <!-- Douyin Pages -->

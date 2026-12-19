@@ -7,6 +7,8 @@ const App = {
     douyinAccountInfo: null,
     _updateInfo: null,
 
+    _appStarted: false,
+
     async init() {
         console.log('App initializing...');
 
@@ -14,18 +16,46 @@ const App = {
         Toast.init();
         Modal.init();
 
+        // 管理面板登录检查：服务端部署需登录；桌面版本地模式免登录直接放行
+        if (typeof AdminAuth !== 'undefined') {
+            const canStart = await AdminAuth.check();
+            if (!canStart) {
+                console.log('等待管理面板登录...');
+                return;
+            }
+        }
+
+        this.startApp();
+    },
+
+    /** 登录通过（或免登录）后启动应用主体；登录成功回调也会调用此方法 */
+    startApp() {
+        if (this._appStarted) return;
+        this._appStarted = true;
+        console.log('App starting...');
+
+        // 侧边栏当前登录用户块（仅登录模式显示）
+        if (typeof AdminAuth !== 'undefined') {
+            AdminAuth.renderUserBox();
+        }
+
         // 首次加载认证状态（非阻塞，不影响页面首屏渲染速度）
         this.checkAuthStatus();
 
         // 检查 ffmpeg 可用状态
         try {
-            await this.checkFFmpegStatus();
+            this.checkFFmpegStatus();
         } catch (e) {
             console.error('Failed to run initial checkFFmpegStatus:', e);
         }
 
         // 初始化路由
         Router.init();
+
+        // 仍在用默认密码：登录后延迟弹出改密引导，避免遮挡首屏渲染
+        if (typeof AdminAuth !== 'undefined' && AdminAuth.mustChangePassword) {
+            setTimeout(() => AdminAuth.maybePromptDefaultPassword(), 450);
+        }
 
         // 初始化侧边栏手风琴折叠菜单
         this.initSidebarAccordion();

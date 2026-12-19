@@ -296,14 +296,11 @@ const SettingsPage = {
                             <input type="text" class="form-input" id="setting-rss-token" placeholder="自定义安全令牌密钥（留空则公开可读）" />
                             <div class="form-hint">设置后，RSS 订阅接口必须附加 ?token=xxx 才能拉取内容。前端复制订阅链接时会自动携带该令牌。</div>
                         </div>
-                        <div class="form-group" style="margin-top: var(--spacing-md);">
-                            <label class="form-label" for="setting-admin-password">Web 管理后台访问密码 (ADMIN_PASSWORD)</label>
-                            <input type="password" class="form-input" id="setting-admin-password" placeholder="留空则内网免密；设置后访问管理后台需输入密码" />
-                            <div class="form-hint">若将整个服务通过 Lucky 反代暴露至公网，强烈建议配置此密码（启用 HTTP Basic 密码保护），防止管理后台被未授权访问。</div>
-                        </div>
                     </div>
                 </div>
             </div>
+
+            ${typeof AdminUsers !== 'undefined' ? AdminUsers.renderCard() : ''}
 
             <div class="card" style="margin-top: var(--spacing-lg);">
                 <div class="card-body" style="display: flex; justify-content: space-between; align-items: center;">
@@ -369,7 +366,6 @@ const SettingsPage = {
         const rssUploadUrl = document.getElementById('setting-rss-upload-url');
         const rssBaseUrl = document.getElementById('setting-rss-base-url');
         const rssToken = document.getElementById('setting-rss-token');
-        const adminPassword = document.getElementById('setting-admin-password');
         
         const biliQuality = document.getElementById('setting-bili-quality');
         const biliDanmaku = document.getElementById('setting-bili-danmaku');
@@ -422,7 +418,6 @@ const SettingsPage = {
         if (rssUploadUrl) rssUploadUrl.value = data.rss_upload_url || '';
         if (rssBaseUrl) rssBaseUrl.value = data.rss_base_url || '';
         if (rssToken) rssToken.value = data.rss_token || '';
-        if (adminPassword) adminPassword.value = data.admin_password || '';
         
         if (biliQuality) biliQuality.value = data.bili_video_quality || '1080p';
         if (biliDanmaku) biliDanmaku.checked = data.media_bili_danmaku === true;
@@ -432,6 +427,11 @@ const SettingsPage = {
         this.toggleRssSchedules(true);
         this.toggleRssUpload(true);
         this.syncRssEndMinute();
+
+        // 管理员专属：加载用户管理卡片（服务端登录模式下才会渲染该卡片）
+        if (typeof AdminUsers !== 'undefined') {
+            AdminUsers.init();
+        }
     },
 
     formatRssIntervalOption(minutes) {
@@ -606,7 +606,6 @@ const SettingsPage = {
         const rssUploadUrl = document.getElementById('setting-rss-upload-url');
         const rssBaseUrl = document.getElementById('setting-rss-base-url');
         const rssToken = document.getElementById('setting-rss-token');
-        const adminPassword = document.getElementById('setting-admin-password');
         
         const biliQuality = document.getElementById('setting-bili-quality');
         const biliDanmaku = document.getElementById('setting-bili-danmaku');
@@ -659,7 +658,6 @@ const SettingsPage = {
             rss_upload_url: rssUploadUrl ? rssUploadUrl.value.trim() : '',
             rss_base_url: rssBaseUrl ? rssBaseUrl.value.trim() : '',
             rss_token: rssToken ? rssToken.value.trim() : '',
-            admin_password: adminPassword ? adminPassword.value.trim() : '',
             bili_video_quality: biliQuality ? biliQuality.value : '1080p',
             save_media_text: document.getElementById('setting-media-text')?.checked === true,
             media_use_folders: document.getElementById('setting-media-folders')?.checked === true,
@@ -706,7 +704,6 @@ const SettingsPage = {
                 rss_upload_url: '',
                 rss_base_url: '',
                 rss_token: '',
-                admin_password: '',
                 bili_video_quality: '1080p',
                 save_media_text: false,
                 media_use_folders: false,

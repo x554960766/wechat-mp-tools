@@ -32,6 +32,19 @@ const API = {
 
             if (!resp.ok || !isJson) {
                 const errMsg = data.error || data.message || `HTTP ${resp.status}`;
+                // 管理登录态失效：统一交给 AdminAuth 弹出登录遮罩，不重复弹 Toast
+                if (resp.status === 401 && data && data.code === 'AUTH_REQUIRED') {
+                    if (window.AdminAuth && typeof AdminAuth.onUnauthorized === 'function') {
+                        AdminAuth.onUnauthorized(errMsg);
+                    } else if (showError) {
+                        Toast.error(errMsg);
+                    }
+                    const authErr = new Error(errMsg);
+                    authErr.code = 'AUTH_REQUIRED';
+                    authErr.status = 401;
+                    authErr.data = data;
+                    throw authErr;
+                }
                 if (data && (data.need_verify || data.waterwall)) {
                     if (window.WaterWall && typeof WaterWall.handleDetection === 'function') {
                         WaterWall.handleDetection(data.waterwall || data);
@@ -75,6 +88,30 @@ const API = {
 
     delete(url, opts) {
         return this.request(url, { method: 'DELETE', ...opts });
+    },
+
+    // ── Admin Auth API（管理面板登录，非平台扫码登录） ──
+    admin: {
+        me() { return API.get('/api/admin/me', { showError: false }); },
+        login(username, password) {
+            return API.post('/api/admin/login', { username, password }, { showError: false });
+        },
+        logout() { return API.post('/api/admin/logout', {}, { showError: false }); },
+        changePassword(oldPassword, newPassword) {
+            return API.post('/api/admin/password', { old_password: oldPassword, new_password: newPassword }, { showError: false });
+        },
+        revokeSessions() { return API.post('/api/admin/sessions/revoke', {}, { showError: false }); },
+        listUsers() { return API.get('/api/admin/users'); },
+        addUser(username, password, role) {
+            return API.post('/api/admin/users', { username, password, role });
+        },
+        updateUser(username, patch) {
+            return API.request(`/api/admin/users/${encodeURIComponent(username)}`, { method: 'PATCH', body: patch });
+        },
+        deleteUser(username) {
+            return API.delete(`/api/admin/users/${encodeURIComponent(username)}`);
+        },
+        audit(limit = 100) { return API.get(`/api/admin/audit?limit=${limit}`); },
     },
 
     // ── Auth API ──────────────────────────────────────

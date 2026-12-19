@@ -45,7 +45,8 @@ from backend.runtime import configure_runtime, resource_dir
 
 configure_runtime()
 
-from backend.config import ensure_dirs, init_admin_auth
+from backend.config import ensure_dirs
+from backend.admin_auth import init_admin_auth
 from backend.auth import auth_bp
 from backend.accounts import accounts_bp
 from backend.articles import articles_bp
@@ -218,6 +219,10 @@ def main():
     args = parser.parse_args()
 
     os.environ["WECHAT_MP_PORT"] = str(args.port)
+    # 非回环监听（局域网/公网暴露）→ 视为服务端部署，强制启用管理登录
+    if (args.host or "").strip().lower() not in ("127.0.0.1", "localhost", "::1"):
+        os.environ["WMP_SERVER_MODE"] = "1"
+
     ensure_dirs()
 
     print()
