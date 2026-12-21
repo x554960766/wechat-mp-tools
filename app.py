@@ -45,7 +45,8 @@ from backend.runtime import configure_runtime, resource_dir
 
 configure_runtime()
 
-from backend.config import ensure_dirs, init_admin_auth
+from backend.config import ensure_dirs
+from backend.admin_auth import init_admin_auth, bootstrap_on_startup
 from backend.auth import auth_bp
 from backend.accounts import accounts_bp
 from backend.articles import articles_bp
@@ -219,6 +220,7 @@ def main():
 
     os.environ["WECHAT_MP_PORT"] = str(args.port)
     ensure_dirs()
+    bootstrap_on_startup()
 
     print()
     print("=" * 56)

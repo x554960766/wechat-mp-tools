@@ -1236,6 +1236,49 @@ def fetch_wechat_article_html(url: str, review_id: str = "") -> tuple[str, str, 
     return "", clean_orig_url, http_error or browser_error or "抓取文章失败"
 
 
+def _dir_has_downloaded_article(art_dir: Path) -> bool:
+    """判断文章目录是否已包含有效下载产物，用于重名文章目录去重。"""
+    if not art_dir.exists() or not art_dir.is_dir():
+        return False
+    return (
+        (art_dir / "metadata.json").is_file()
+        or (art_dir / "content.txt").is_file()
+        or (art_dir / "data.json").is_file()
+        or any(art_dir.glob("*.html"))
+        or any(art_dir.glob("*.md"))
+        or any(art_dir.glob("*.pdf"))
+    )
+
+
+def _wrap_article_html(title: str, body_html: str) -> str:
+    return (
+        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
+        '  <meta charset="UTF-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        f'  <title>{title}</title>\n'
+        '  <style>\n'
+        '    @page { margin: 15mm 12mm; size: A4; }\n'
+        '    body { max-width: 720px; margin: 0 auto; padding: 20px;\n'
+        "           font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
+        '           line-height: 1.8; color: #333; word-break: break-word; }\n'
+        '    img, video { max-width: 100%; height: auto; display: block; margin: 14px auto;\n'
+        '                 page-break-inside: avoid; break-inside: avoid; border-radius: 4px; }\n'
+        '    h1, h2, h3, h4, h5, h6 { page-break-after: avoid; break-after: avoid; color: #111; }\n'
+        '    h1 { font-size: 24px; margin-bottom: 16px; }\n'
+        '    blockquote { margin: 14px 0; padding: 10px 16px; background: #f8f9fa; border-left: 4px solid #07c160; color: #555; }\n'
+        '    table { width: 100%; border-collapse: collapse; margin: 15px 0; }\n'
+        '    th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }\n'
+        '    th { background-color: #f2f2f2; font-weight: 600; }\n'
+        '    code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; background-color: #f6f8fa; border-radius: 4px; }\n'
+        '    pre { padding: 12px; overflow-x: auto; line-height: 1.5; }\n'
+        '    #js_content, .rich_media_content { visibility: visible !important; }\n'
+        '  </style>\n</head>\n<body>\n'
+        f'<h1>{title}</h1>\n'
+        '<div id="js_content">\n' + body_html + '\n</div>\n'
+        '</body>\n</html>'
+    )
+
+
 def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redirect_depth: int = 0, review_id: str = "") -> dict:
     """
     下载单篇文章 (具备三级抗风控抓取能力)
@@ -1252,8 +1295,14 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     """
     MAX_REDIRECT_DEPTH = 3
     settings = get_settings()
-    save_images = settings.get("auto_save_images", True)
-    save_videos = settings.get("auto_save_videos", True)
+    save_html = bool(settings.get("save_html", True))
+    save_images = bool(settings.get("auto_save_images", True))
+    save_markdown = bool(settings.get("save_markdown", True))
+    save_pdf = bool(settings.get("save_pdf", False))
+    save_videos = bool(settings.get("auto_save_videos", False))
+    save_text = bool(settings.get("save_text", False))
+    save_raw_html = bool(settings.get("save_raw_html", False))
+    save_data_json = bool(settings.get("save_data_json", True))
 
     safe_title = sanitize(title_hint) if title_hint else "article"
     art_dir = out_dir / safe_title
@@ -1392,14 +1441,16 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         safe_title = sanitize(page_title)
 
     art_dir = out_dir / safe_title
-    if art_dir.exists() and any(art_dir.glob("*.html")):
+    if _dir_has_downloaded_article(art_dir):
         counter = 1
-        while (out_dir / f"{safe_title}_{counter}").exists() and any((out_dir / f"{safe_title}_{counter}").glob("*.html")):
+        while _dir_has_downloaded_article(out_dir / f"{safe_title}_{counter}"):
             counter += 1
         art_dir = out_dir / f"{safe_title}_{counter}"
 
+    art_dir.mkdir(parents=True, exist_ok=True)
     media_dir = art_dir / "media"
-    media_dir.mkdir(parents=True, exist_ok=True)
+    if save_images or save_videos:
+        media_dir.mkdir(parents=True, exist_ok=True)
 
     # 提取正文区域
     content_html = extract_article_content(raw_html)
@@ -1551,67 +1602,24 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     # 同时处理 data-src -> src 替换
     localized = re.sub(r'data-src="([^"]*)"', r'src="\1"', localized)
 
-    # 生成离线 HTML
-    full_html = (
-        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
-        '  <meta charset="UTF-8">\n'
-        '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-        f'  <title>{safe_title}</title>\n'
-        '  <style>\n'
-        '    @page { margin: 15mm 12mm; size: A4; }\n'
-        '    body { max-width: 720px; margin: 0 auto; padding: 20px;\n'
-        "           font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
-        '           line-height: 1.8; color: #333; word-break: break-word; }\n'
-        '    img, video { max-width: 100%; height: auto; display: block; margin: 14px auto;\n'
-        '                 page-break-inside: avoid; break-inside: avoid; border-radius: 4px; }\n'
-        '    h1, h2, h3, h4, h5, h6 { page-break-after: avoid; break-after: avoid; color: #111; }\n'
-        '    h1 { font-size: 24px; margin-bottom: 16px; }\n'
-        '    blockquote { margin: 14px 0; padding: 10px 16px; background: #f8f9fa; border-left: 4px solid #07c160; color: #555; }\n'
-        '    table { width: 100%; border-collapse: collapse; margin: 15px 0; }\n'
-        '    th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }\n'
-        '    th { background-color: #f2f2f2; font-weight: 600; }\n'
-        '    code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; background-color: #f6f8fa; border-radius: 4px; }\n'
-        '    pre { padding: 12px; overflow-x: auto; line-height: 1.5; }\n'
-        '    #js_content, .rich_media_content { visibility: visible !important; }\n'
-        '  </style>\n</head>\n<body>\n'
-        f'<h1>{safe_title}</h1>\n'
-        '<div id="js_content">\n' + localized + '\n</div>\n'
-        '</body>\n</html>'
-    )
-
-    html_path = art_dir / f"{safe_title}.html"
-    html_path.write_text(full_html, encoding="utf-8")
+    # 生成离线 HTML（开启离线 HTML 或需要导出 PDF 时构建）
+    html_path = None
+    full_html = ""
+    if save_html or save_pdf:
+        full_html = _wrap_article_html(safe_title, localized)
+    if save_html:
+        html_path = art_dir / f"{safe_title}.html"
+        html_path.write_text(full_html, encoding="utf-8")
 
     # 生成并保存原始 HTML (保持外部资源链接不变)
-    raw_localized = content_html
-    raw_localized = re.sub(r'data-src="([^"]*)"', r'src="\1"', raw_localized)
-    raw_full_html = (
-        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
-        '  <meta charset="UTF-8">\n'
-        '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-        f'  <title>{safe_title}</title>\n'
-        '  <style>\n'
-        '    @page { margin: 15mm 12mm; size: A4; }\n'
-        '    body { max-width: 720px; margin: 0 auto; padding: 20px;\n'
-        "           font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
-        '           line-height: 1.8; color: #333; word-break: break-word; }\n'
-        '    img, video { max-width: 100%; height: auto; display: block; margin: 14px auto;\n'
-        '                 page-break-inside: avoid; break-inside: avoid; border-radius: 4px; }\n'
-        '    h1, h2, h3, h4, h5, h6 { page-break-after: avoid; break-after: avoid; color: #111; }\n'
-        '    h1 { font-size: 24px; margin-bottom: 16px; }\n'
-        '    blockquote { margin: 14px 0; padding: 10px 16px; background: #f8f9fa; border-left: 4px solid #07c160; color: #555; }\n'
-        '    table { width: 100%; border-collapse: collapse; margin: 15px 0; }\n'
-        '    th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }\n'
-        '    th { background-color: #f2f2f2; font-weight: 600; }\n'
-        '    code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; background-color: #f6f8fa; border-radius: 4px; }\n'
-        '    pre { padding: 12px; overflow-x: auto; line-height: 1.5; }\n'
-        '    #js_content, .rich_media_content { visibility: visible !important; }\n'
-        '  </style>\n</head>\n<body>\n'
-        f'<h1>{safe_title}</h1>\n'
-        '<div id="js_content">\n' + raw_localized + '\n</div>\n'
-        '</body>\n</html>'
-    )
-    (art_dir / f"{safe_title}_raw.html").write_text(raw_full_html, encoding="utf-8")
+    raw_html_path = None
+    raw_localized = ""
+    if save_raw_html or save_data_json:
+        raw_localized = re.sub(r'data-src="([^"]*)"', r'src="\1"', content_html)
+    if save_raw_html:
+        raw_full_html = _wrap_article_html(safe_title, raw_localized)
+        raw_html_path = art_dir / f"{safe_title}_raw.html"
+        raw_html_path.write_text(raw_full_html, encoding="utf-8")
 
     # 提取公众号 source 名字
     source = ""
@@ -1640,23 +1648,28 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         if author_match:
             author = unescape(author_match.group(1)).strip()
 
-    new_json_data = {
-        "source": source,
-        "author": author,
-        "title": page_title or safe_title,
-        "url": url,
-        "cover_url": cover_url,
-        "publish_time": publish_time,
-        "content": raw_localized
-    }
-    (art_dir / "data.json").write_text(json.dumps(new_json_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    data_json_path = None
+    if save_data_json:
+        new_json_data = {
+            "source": source,
+            "author": author,
+            "title": page_title or safe_title,
+            "url": url,
+            "cover_url": cover_url,
+            "publish_time": publish_time,
+            "content": raw_localized,
+        }
+        data_json_path = art_dir / "data.json"
+        data_json_path.write_text(json.dumps(new_json_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 保存纯文本内容（用于 AI 一键转写）
-    clean_text = clean_html_to_text(filtered_html)
-    (art_dir / "content.txt").write_text(clean_text, encoding="utf-8")
+    # 保存纯文本内容（按需开启）
+    text_file_path = None
+    if save_text:
+        clean_text = clean_html_to_text(filtered_html)
+        text_file_path = art_dir / "content.txt"
+        text_file_path.write_text(clean_text, encoding="utf-8")
 
     # 1. 保存 Markdown (.md) 文件
-    save_markdown = settings.get("save_markdown", True)
     md_file_path = None
     if save_markdown:
         try:
@@ -1674,15 +1687,33 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
             pass
 
     # 2. 导出 PDF (.pdf) 文件
-    save_pdf = settings.get("save_pdf", True)
     pdf_file_path = None
     if save_pdf:
+        tmp_pdf_html = None
         try:
             target_pdf = art_dir / f"{safe_title}.pdf"
-            if export_html_to_pdf(html_path, target_pdf, title=safe_title):
+            source_html = html_path
+            if source_html is None:
+                tmp_pdf_html = art_dir / f".{safe_title}.pdf_tmp.html"
+                tmp_pdf_html.write_text(full_html, encoding="utf-8")
+                source_html = tmp_pdf_html
+            if export_html_to_pdf(source_html, target_pdf, title=safe_title):
                 pdf_file_path = target_pdf
         except Exception:
             pass
+        finally:
+            if tmp_pdf_html is not None:
+                try:
+                    tmp_pdf_html.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    has_html = bool(html_path and html_path.exists())
+    has_raw_html = bool(raw_html_path and raw_html_path.exists())
+    has_data_json = bool(data_json_path and data_json_path.exists())
+    has_text = bool(text_file_path and text_file_path.exists())
+    has_md = bool(md_file_path and md_file_path.exists())
+    has_pdf = bool(pdf_file_path and pdf_file_path.exists())
 
     # 保存元数据
     meta = {
@@ -1700,12 +1731,17 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         "resources_count": len(url_map),
         "videos_count": len(video_iframes),
         "leftover_urls": len(find_mmbiz_urls(localized)),
-        "has_clean_text": True,
-        "clean_text_file": "content.txt",
-        "has_markdown": md_file_path is not None and md_file_path.exists(),
-        "markdown_file": f"{safe_title}.md" if (md_file_path and md_file_path.exists()) else "",
-        "has_pdf": pdf_file_path is not None and pdf_file_path.exists(),
-        "pdf_file": f"{safe_title}.pdf" if (pdf_file_path and pdf_file_path.exists()) else "",
+        "has_html": has_html,
+        "html_file": f"{safe_title}.html" if has_html else "",
+        "has_raw_html": has_raw_html,
+        "raw_html_file": f"{safe_title}_raw.html" if has_raw_html else "",
+        "has_data_json": has_data_json,
+        "has_clean_text": has_text,
+        "clean_text_file": "content.txt" if has_text else "",
+        "has_markdown": has_md,
+        "markdown_file": f"{safe_title}.md" if has_md else "",
+        "has_pdf": has_pdf,
+        "pdf_file": f"{safe_title}.pdf" if has_pdf else "",
     }
     (art_dir / "metadata.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2),
@@ -1723,8 +1759,13 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         "cover_url": cover_url,
         "digest": digest,
         "publish_time": publish_time,
-        "has_markdown": meta["has_markdown"],
-        "markdown_path": str(md_file_path) if md_file_path and md_file_path.exists() else "",
-        "has_pdf": meta["has_pdf"],
-        "pdf_path": str(pdf_file_path) if pdf_file_path and pdf_file_path.exists() else "",
+        "has_html": has_html,
+        "html_path": str(html_path) if has_html else "",
+        "has_raw_html": has_raw_html,
+        "has_text": has_text,
+        "has_data_json": has_data_json,
+        "has_markdown": has_md,
+        "markdown_path": str(md_file_path) if has_md else "",
+        "has_pdf": has_pdf,
+        "pdf_path": str(pdf_file_path) if has_pdf else "",
     }

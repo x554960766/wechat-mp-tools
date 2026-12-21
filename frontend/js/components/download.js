@@ -9,7 +9,7 @@ const DownloadPage = {
         return `
             <div class="page-header">
                 <h2 class="page-title">网址下载</h2>
-                <p class="page-description">输入微信公众号文章 URL，直接下载文章内容（含图片和视频）</p>
+                <p class="page-description">输入微信公众号文章 URL 批量下载；下载输出类型（默认离线 HTML、图片、Markdown、data.json）可在 <a href="#settings" style="color: var(--primary); text-decoration: none; font-weight: 500;">系统设置 → 下载与存储配置</a> 中按需配置</p>
             </div>
 
             <div class="card" style="margin-bottom: var(--spacing-lg);">

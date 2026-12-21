@@ -94,7 +94,15 @@ const LoginPage = {
 
     _startEventPolling() {
         if (this._eventTimer) clearInterval(this._eventTimer);
+        if (typeof AdminAuth !== 'undefined' && AdminAuth.enabled
+            && (!AdminAuth.user || AdminAuth.user.role !== 'admin')) {
+            return;
+        }
         this._eventTimer = setInterval(async () => {
+            if (typeof AdminAuth !== 'undefined' && AdminAuth.enabled
+                && (!AdminAuth.user || AdminAuth.user.role !== 'admin' || AdminAuth.mustChangePassword)) {
+                return;
+            }
             try {
                 const data = await API.accountPool.events();
                 if (data.events && data.events.length > 0) {

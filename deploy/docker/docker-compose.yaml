@@ -45,8 +45,12 @@ services:
       RSS_BASE_URL: ${RSS_BASE_URL:-}
       RSS_LOCAL_AVATAR: ${RSS_LOCAL_AVATAR:-1}
       RSS_AVATAR_FROM_ARTICLE: ${RSS_AVATAR_FROM_ARTICLE:-1}
-      # 可选：Web 管理后台访问密码（留空免密；设置后开启 HTTP Basic 认证，防公网未授权访问）
+      # 可选：Docker / 服务端管理后台登录（留空默认免登录，正常客户端不启用）
+      # 配置 ADMIN_PASSWORD（推荐）或设 WMP_AUTH_ENABLED=1 即开启登录与多用户权限体系
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      WMP_AUTH_ENABLED: ${WMP_AUTH_ENABLED:-}
+      # 位于 Nginx / Lucky / Caddy 反代后可设为 1，用于记录真实访客 IP 与登录防爆破
+      WMP_TRUST_PROXY: ${WMP_TRUST_PROXY:-}
       # 数据库存储引擎配置（默认 sqlite 零配置落盘至 ./data/wechat_tools.db）
       # 若连接外部或下方容器内 MySQL，设为 DB_TYPE=mysql
       DB_TYPE: ${DB_TYPE:-sqlite}

@@ -330,11 +330,20 @@ def _read_content(item: dict, base_url: str) -> str:
                     body = body[:MAX_CONTENT_CHARS]
                 return body
 
-        # 回落方案：读取 content.txt 并用段落包裹
+        # 回落方案：读取 content.txt 或 Markdown 并用段落包裹
         txt = p / "content.txt"
         if txt.is_file():
             text = txt.read_text(encoding="utf-8", errors="replace")
             lines = [f"<p>{html.escape(ln)}</p>" for ln in text.splitlines() if ln.strip()]
+            body = "\n".join(lines)
+            if len(body) > MAX_CONTENT_CHARS:
+                body = body[:MAX_CONTENT_CHARS]
+            return body
+
+        md_files = sorted(p.glob("*.md"))
+        if md_files:
+            md_text = md_files[0].read_text(encoding="utf-8", errors="replace")
+            lines = [f"<p>{html.escape(ln)}</p>" for ln in md_text.splitlines() if ln.strip()]
             body = "\n".join(lines)
             if len(body) > MAX_CONTENT_CHARS:
                 body = body[:MAX_CONTENT_CHARS]

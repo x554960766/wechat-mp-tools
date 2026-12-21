@@ -25,6 +25,8 @@ from flask import Flask, jsonify, send_from_directory
 from backend.runtime import configure_runtime, resource_dir
 
 configure_runtime()
+# 本入口固定用于服务端部署（Docker / NAS / VPS），按配置可选启用管理面板登录
+os.environ.setdefault("WMP_SERVER_MODE", "1")
 
 if not logging.getLogger().handlers:
     logging.basicConfig(
@@ -39,7 +41,8 @@ from backend.account_pool_api import account_pool_bp
 from backend.accounts import accounts_bp
 from backend.articles import articles_bp
 from backend.auth import auth_bp
-from backend.config import APP_VERSION, ensure_dirs, get_settings, save_settings, init_admin_auth
+from backend.config import APP_VERSION, ensure_dirs, get_settings, save_settings
+from backend.admin_auth import init_admin_auth, bootstrap_on_startup
 from backend.proxy import proxy_bp
 
 ENABLED_MODULES = [
@@ -185,6 +188,7 @@ def main():
     args = parser.parse_args()
 
     ensure_dirs()
+    bootstrap_on_startup()
 
     print("=" * 56)
     print(f"  微信公众号 + RSS 服务  v{APP_VERSION}")

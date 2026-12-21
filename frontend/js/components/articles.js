@@ -27,7 +27,7 @@ const ArticlesPage = {
         return `
             <div class="page-header">
                 <h2 class="page-title">文章下载</h2>
-                <p class="page-description">选择公众号，浏览并下载文章</p>
+                <p class="page-description">选择公众号，浏览并下载文章；下载输出类型（默认离线 HTML、图片、Markdown、data.json）可在 <a href="#settings" style="color: var(--primary); text-decoration: none; font-weight: 500;">系统设置 → 下载与存储配置</a> 中按需配置</p>
             </div>
 
             <!-- 公众号选择器 -->

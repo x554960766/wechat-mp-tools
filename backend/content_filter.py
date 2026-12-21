@@ -288,6 +288,7 @@ def refilter_existing(download_dir, dry_run: bool = True, force: bool = False) -
     只处理「清洗后」的 ``<标题>.html``，改写前留一份 ``.html.bak``；
     ``content.txt`` 同步重算（RSS 读的就是它）。``_raw.html`` 不动。
     """
+    from backend.config import get_settings
     from backend.downloader import clean_html_to_text
 
     root = Path(download_dir)
@@ -337,19 +338,20 @@ def refilter_existing(download_dir, dry_run: bool = True, force: bool = False) -
                         backup.write_text(original, encoding="utf-8")
                     html_path.write_text(filtered, encoding="utf-8")
 
-                # content.txt 由过滤后的正文重算，RSS 立即受益。
-                # 用 bs4 精确定位 #js_content，避免把 <title>/<h1> 也算进正文。
-                body_html = filtered
-                try:
-                    node = BeautifulSoup(filtered, "html.parser").find(id="js_content")
-                    if node is not None:
-                        body_html = str(node)
-                except Exception:  # noqa: BLE001
-                    pass
-                (art_dir / "content.txt").write_text(
-                    clean_html_to_text(body_html), encoding="utf-8"
-                )
-                result["content_updated"] += 1
+                # 仅在原本存在 content.txt 或配置开启纯文本导出时重算，避免静默新增未勾选的文件
+                text_path = art_dir / "content.txt"
+                if text_path.is_file() or get_settings().get("save_text", False):
+                    body_html = filtered
+                    try:
+                        node = BeautifulSoup(filtered, "html.parser").find(id="js_content")
+                        if node is not None:
+                            body_html = str(node)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    text_path.write_text(
+                        clean_html_to_text(body_html), encoding="utf-8"
+                    )
+                    result["content_updated"] += 1
             except Exception as exc:  # noqa: BLE001
                 result["errors"].append(f"{art_dir.name}: {exc}")
 

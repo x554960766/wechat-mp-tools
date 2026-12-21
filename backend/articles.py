@@ -1638,9 +1638,19 @@ def _sync_history_from_disk(history: list) -> bool:
                     if not art_dir.is_dir():
                         continue
 
-                    # 检查目录下是否存在 html 文件
+                    # 检查目录下是否存在任意有效文章产物
                     html_files = [f for f in art_dir.glob("*.html") if not f.name.endswith("_raw.html")]
-                    if not html_files:
+                    md_files = list(art_dir.glob("*.md"))
+                    pdf_files = list(art_dir.glob("*.pdf"))
+                    has_article_files = (
+                        bool(html_files)
+                        or bool(md_files)
+                        or bool(pdf_files)
+                        or (art_dir / "content.txt").is_file()
+                        or (art_dir / "data.json").is_file()
+                        or (art_dir / "metadata.json").is_file()
+                    )
+                    if not has_article_files:
                         # 检查是否为失败下载遗留的空目录（仅有空 media 目录等），如果是则安全清理
                         try:
                             has_files = any(f.is_file() for f in art_dir.rglob("*"))
@@ -1673,8 +1683,9 @@ def _sync_history_from_disk(history: list) -> bool:
                             except Exception:
                                 pass
 
-                        has_md = meta.get("has_markdown") if "has_markdown" in meta else (any(art_dir.glob("*.md")))
-                        has_pdf = meta.get("has_pdf") if "has_pdf" in meta else (any(art_dir.glob("*.pdf")))
+                        has_html = meta.get("has_html") if "has_html" in meta else bool(html_files)
+                        has_md = meta.get("has_markdown") if "has_markdown" in meta else bool(md_files)
+                        has_pdf = meta.get("has_pdf") if "has_pdf" in meta else bool(pdf_files)
                         new_item = {
                             "title": meta.get("title") or art_dir.name,
                             "link": link,
@@ -1686,6 +1697,7 @@ def _sync_history_from_disk(history: list) -> bool:
                             "cover_url": meta.get("cover_url", ""),
                             "digest": meta.get("digest", ""),
                             "publish_time": meta.get("publish_time") or int(time_val),
+                            "has_html": has_html,
                             "has_markdown": has_md,
                             "has_pdf": has_pdf,
                         }
@@ -1955,6 +1967,7 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
                 "cover_url": result.get("cover_url", ""),
                 "digest": result.get("digest", ""),
                 "publish_time": result.get("publish_time", int(time.time())),
+                "has_html": result.get("has_html", True),
                 "has_markdown": result.get("has_markdown", False),
                 "has_pdf": result.get("has_pdf", False),
             }
@@ -2078,6 +2091,7 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
         "cover_url": result.get("cover_url", ""),
         "digest": result.get("digest", ""),
         "publish_time": result.get("publish_time", int(time.time())),
+        "has_html": result.get("has_html", True),
         "has_markdown": result.get("has_markdown", False),
         "has_pdf": result.get("has_pdf", False),
         "review_id": review_id,
@@ -2630,7 +2644,7 @@ def serve_file(filepath=""):
 
     allowed_roots = [download_dir, default_out_dir]
     safe_extensions = {
-        ".html", ".htm", ".md", ".pdf",
+        ".html", ".htm", ".md", ".pdf", ".txt",
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
         ".mp4", ".mp3", ".wav", ".m4a",
         ".css", ".js",

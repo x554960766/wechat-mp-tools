@@ -6,6 +6,8 @@ const App = {
     isDouyinLoggedIn: false,
     douyinAccountInfo: null,
     _updateInfo: null,
+    _updatePollTimer: null,
+    _appStarted: false,
 
     async init() {
         console.log('App initializing...');
@@ -13,6 +15,27 @@ const App = {
         // 初始化基础组件
         Toast.init();
         Modal.init();
+
+        // 管理面板登录检查：仅 Docker / 服务端按需启用，桌面客户端免登录直接放行
+        if (typeof AdminAuth !== 'undefined') {
+            const canStart = await AdminAuth.check();
+            if (!canStart) {
+                console.log('等待管理面板登录...');
+                return;
+            }
+        }
+
+        await this.startApp();
+    },
+
+    async startApp() {
+        if (this._appStarted) return;
+        this._appStarted = true;
+        console.log('App starting...');
+
+        if (typeof AdminAuth !== 'undefined') {
+            AdminAuth.renderUserBox();
+        }
 
         // 首次加载认证状态（非阻塞，不影响页面首屏渲染速度）
         this.checkAuthStatus();
@@ -27,11 +50,19 @@ const App = {
         // 初始化路由
         Router.init();
 
+        // 仍在使用自动生成的初始密码：登录后强制引导改密
+        if (typeof AdminAuth !== 'undefined' && AdminAuth.mustChangePassword) {
+            setTimeout(() => AdminAuth.maybePromptDefaultPassword(), 450);
+        }
+
         // 初始化侧边栏手风琴折叠菜单
         this.initSidebarAccordion();
 
         // 启动定时状态检查 (每 30 秒检查一次登录态)
-        setInterval(() => this.checkAuthStatus(), 30000);
+        setInterval(() => {
+            if (typeof AdminAuth !== 'undefined' && AdminAuth.enabled && !AdminAuth.user) return;
+            this.checkAuthStatus();
+        }, 30000);
 
         // 延迟 3 秒检查版本更新（非阻塞）
         setTimeout(() => this.checkForUpdates(), 3000);
@@ -43,13 +74,11 @@ const App = {
             const wechatData = await API.auth.status();
             
             // 抖音登录状态
-            const dyRes = await fetch('/api/douyin-auth/status');
-            const dyText = await dyRes.text();
-            let dyData = {};
+            let dyData = { logged_in: false };
             try {
-                dyData = JSON.parse(dyText);
+                dyData = await API.get('/api/douyin-auth/status', { showError: false });
             } catch (e) {
-                dyData = { logged_in: false };
+                if (e && e.code === 'AUTH_REQUIRED') throw e;
             }
             
             // 小红书登录状态
@@ -88,15 +117,19 @@ const App = {
                 }
             }
 
-            // 账号池踢出事件轮询（全局提示）
-            try {
-                const evData = await API.accountPool.events();
-                if (evData.events && evData.events.length > 0) {
-                    for (const ev of evData.events) {
-                        Toast.warning(`账号【${ev.nickname || '未知'}】${ev.reason}，已被移出账号池`);
+            // 账号池踢出事件轮询（全局提示，仅管理员在未待改密时消费队列）
+            const skipKickPoll = typeof AdminAuth !== 'undefined' && AdminAuth.enabled
+                && (!AdminAuth.user || AdminAuth.user.role !== 'admin' || AdminAuth.mustChangePassword);
+            if (!skipKickPoll) {
+                try {
+                    const evData = await API.accountPool.events();
+                    if (evData.events && evData.events.length > 0) {
+                        for (const ev of evData.events) {
+                            Toast.warning(`账号【${ev.nickname || '未知'}】${ev.reason}，已被移出账号池`);
+                        }
                     }
-                }
-            } catch (e) { /* silent */ }
+                } catch (e) { /* silent */ }
+            }
         } catch (err) {
             console.error('Failed to fetch auth status:', err);
             this.updateLoginStatus(false, false, false);
@@ -355,7 +388,15 @@ const App = {
         }
     },
 
+    stopUpdatePolling() {
+        if (this._updatePollTimer) {
+            clearInterval(this._updatePollTimer);
+            this._updatePollTimer = null;
+        }
+    },
+
     async showUpdateModal() {
+        this.stopUpdatePolling();
         // 打开加载中提示弹窗
         Modal.open({
             title: '🔄 正在检查更新',
@@ -422,29 +463,42 @@ const App = {
             }
 
             // 发现更新，展示新版本说明
-            const notes = (data.release_notes || '暂无更新说明').replace(/\n/g, '<br>');
+            const notes = this.esc(data.release_notes || '暂无更新说明').replace(/\n/g, '<br>');
             const sizeStr = data.asset_size ? `(${(data.asset_size / 1024 / 1024).toFixed(1)} MB)` : '';
+            const assetHint = data.asset_name
+                ? `<div style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 10px;">匹配安装包：${this.esc(data.asset_name)} ${sizeStr}</div>`
+                : '';
+            const canAuto = !!data.can_auto_install;
+            const downloadActionHtml = data.download_url
+                ? (canAuto
+                    ? `<button class="btn btn-primary" onclick="App.startUpdateDownload(true)" id="btn-start-update" style="width: 100%;">🚀 一键下载并覆盖更新 ${sizeStr}</button>
+                       <div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 8px; text-align: center;">下载完成后将自动解压校验、覆盖旧程序并重启，用户数据自动保留。</div>`
+                    : `<button class="btn btn-primary" onclick="App.startUpdateDownload(false)" id="btn-start-update" style="width: 100%;">📥 下载更新包 ${sizeStr}</button>
+                       ${data.auto_install_reason ? `<div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 8px; line-height: 1.5;">提示：${this.esc(data.auto_install_reason)}</div>` : ''}`)
+                : `<a href="${this.esc(data.release_url)}" target="_blank" class="btn btn-primary" style="width: 100%; text-decoration: none; text-align: center; display: block; line-height: 2.4;">前往 GitHub 下载</a>`;
 
             Modal.open({
                 title: '🎉 发现新版本',
+                onClose: () => this.stopUpdatePolling(),
                 content: `
                     <div style="padding: 10px 0;">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; padding: 12px 16px; background: var(--bg-glass); border-radius: var(--radius-md); border: 1px solid var(--border-color);">
                             <div>
                                 <div style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 4px;">当前版本</div>
-                                <div style="font-size: 1rem; font-weight: 600;">v${data.current_version}</div>
+                                <div style="font-size: 1rem; font-weight: 600;">v${this.esc(data.current_version)}</div>
                             </div>
                             <div style="font-size: 1.2rem; color: var(--text-muted);">→</div>
                             <div>
                                 <div style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 4px;">最新版本</div>
-                                <div style="font-size: 1rem; font-weight: 600; color: var(--success);">v${data.latest_version}</div>
+                                <div style="font-size: 1rem; font-weight: 600; color: var(--success);">v${this.esc(data.latest_version)}</div>
                             </div>
                         </div>
+                        ${assetHint}
                         <div style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 16px; max-height: 150px; overflow-y: auto; padding: 12px; background: var(--bg-input); border-radius: var(--radius-sm); line-height: 1.6;">
                             <strong style="color: var(--text-primary);">更新说明：</strong><br>${notes}
                         </div>
                         <div id="update-download-area">
-                            ${data.download_url ? `<button class="btn btn-primary" onclick="App.startUpdateDownload()" id="btn-start-update" style="width: 100%;">📥 下载更新包 ${sizeStr}</button>` : `<a href="${data.release_url}" target="_blank" class="btn btn-primary" style="width: 100%; text-decoration: none; text-align: center; display: block; line-height: 2.4;">前往 GitHub 下载</a>`}
+                            ${downloadActionHtml}
                         </div>
                         <div id="update-progress-area" style="display: none;">
                             <div style="background: var(--bg-input); border-radius: 8px; height: 16px; overflow: hidden; margin-bottom: 12px;">
@@ -456,15 +510,22 @@ const App = {
                             </div>
                         </div>
                         <div id="update-done-area" style="display: none; text-align: center;">
-                            <p style="color: var(--success); font-weight: 600; margin-bottom: 12px;">✅ 下载完成！</p>
-                            <p style="color: var(--text-secondary); font-size: 0.85rem; margin-bottom: 16px;">请关闭当前程序后，解压新版本覆盖旧文件即可完成更新。</p>
-                            <button class="btn btn-primary" onclick="App.openUpdateFolder()" style="width: 100%;">📂 打开下载目录</button>
+                            <p style="color: var(--success); font-weight: 600; margin-bottom: 12px;" id="update-done-title">✅ 下载完成！</p>
+                            <p style="color: var(--text-secondary); font-size: 0.85rem; margin-bottom: 16px;" id="update-done-desc">${canAuto ? '更新包已就绪，点击下方按钮即可自动覆盖安装并重启。' : '请关闭当前程序后，解压新版本覆盖旧文件即可完成更新。'}</p>
+                            <div id="update-done-actions" style="display: flex; flex-direction: column; gap: 8px;">
+                                ${canAuto ? '<button class="btn btn-primary" onclick="App.startUpdateInstall()" id="btn-install-update" style="width: 100%;">🔄 立即覆盖安装并重启</button>' : ''}
+                                <button class="btn ${canAuto ? 'btn-secondary' : 'btn-primary'}" onclick="App.openUpdateFolder()" style="width: 100%;">📂 打开下载目录</button>
+                            </div>
+                        </div>
+                        <div id="update-restarting-area" style="display: none; text-align: center; padding: 8px 0;">
+                            <p style="color: var(--success); font-weight: 600; margin-bottom: 10px;">✅ 更新准备就绪，正在自动重启...</p>
+                            <p style="color: var(--text-secondary); font-size: 0.85rem; line-height: 1.6;">软件将自动关闭、覆盖替换旧版本并重新启动，请稍候片刻（原有配置与下载记录均已保留）。</p>
                         </div>
                     </div>
                 `,
                 footer: `
                     <div style="display: flex; gap: 8px; width: 100%;">
-                        ${data.release_url ? `<a href="${data.release_url}" target="_blank" class="btn btn-secondary" style="flex: 1; text-decoration: none; text-align: center; line-height: 2.4;">GitHub 页面</a>` : ''}
+                        ${data.release_url ? `<a href="${this.esc(data.release_url)}" target="_blank" class="btn btn-secondary" style="flex: 1; text-decoration: none; text-align: center; line-height: 2.4;">GitHub 页面</a>` : ''}
                         <button class="btn btn-secondary" onclick="Modal.close()" style="flex: 1;">关闭</button>
                     </div>
                 `
@@ -477,7 +538,7 @@ const App = {
                 content: `
                     <div style="padding: 10px 0; text-align: center;">
                         <p style="font-size: 1.1rem; font-weight: 600; color: #ff3b30; margin-bottom: 8px;">检查更新时出错</p>
-                        <p style="color: var(--text-secondary); font-size: 0.85rem; word-break: break-all; margin-bottom: 12px;">${err.message || '网络连接超时，请检查网络或代理配置'}</p>
+                        <p style="color: var(--text-secondary); font-size: 0.85rem; word-break: break-all; margin-bottom: 12px;">${this.esc(err.message || '网络连接超时，请检查网络或代理配置')}</p>
                     </div>
                 `,
                 footer: `
@@ -490,12 +551,15 @@ const App = {
         }
     },
 
-    async startUpdateDownload() {
+    async startUpdateDownload(autoInstall = false) {
         const info = this._updateInfo;
         if (!info || !info.download_url) return;
 
-        const btn = document.getElementById('btn-start-update');
-        if (btn) btn.style.display = 'none';
+        this.stopUpdatePolling();
+        const downloadArea = document.getElementById('update-download-area');
+        if (downloadArea) downloadArea.style.display = 'none';
+        const doneArea = document.getElementById('update-done-area');
+        if (doneArea) doneArea.style.display = 'none';
         const progressArea = document.getElementById('update-progress-area');
         if (progressArea) progressArea.style.display = 'block';
 
@@ -503,10 +567,15 @@ const App = {
             await API.version.download(info.download_url);
         } catch (e) {
             Toast.error('启动下载失败: ' + e.message);
+            if (progressArea) progressArea.style.display = 'none';
+            if (downloadArea) {
+                downloadArea.style.display = 'block';
+                downloadArea.innerHTML = `<button class="btn btn-primary" onclick="App.startUpdateDownload(${autoInstall ? 'true' : 'false'})" style="width: 100%;">🔄 重试下载</button>`;
+            }
             return;
         }
 
-        const pollId = setInterval(async () => {
+        this._updatePollTimer = setInterval(async () => {
             try {
                 const st = await API.version.progress();
                 const bar = document.getElementById('update-progress-bar');
@@ -521,19 +590,107 @@ const App = {
                     const totalMB = st.total_size ? (st.total_size / 1024 / 1024).toFixed(1) : '?';
                     if (text) text.textContent = `${dlMB} MB / ${totalMB} MB`;
                 } else if (st.status === 'done') {
-                    clearInterval(pollId);
+                    this.stopUpdatePolling();
+                    if (autoInstall && this._updateInfo && this._updateInfo.can_auto_install) {
+                        this.startUpdateInstall();
+                        return;
+                    }
                     if (progressArea) progressArea.style.display = 'none';
-                    const doneArea = document.getElementById('update-done-area');
                     if (doneArea) doneArea.style.display = 'block';
                 } else if (st.status === 'error') {
-                    clearInterval(pollId);
+                    this.stopUpdatePolling();
                     Toast.error('下载失败: ' + (st.error || '未知错误'));
                     if (progressArea) progressArea.style.display = 'none';
-                    const downloadArea = document.getElementById('update-download-area');
-                    if (downloadArea) downloadArea.innerHTML = `<button class="btn btn-primary" onclick="App.startUpdateDownload()" style="width: 100%;">🔄 重试下载</button>`;
+                    if (downloadArea) {
+                        downloadArea.style.display = 'block';
+                        downloadArea.innerHTML = `<button class="btn btn-primary" onclick="App.startUpdateDownload(${autoInstall ? 'true' : 'false'})" style="width: 100%;">🔄 重试下载</button>`;
+                    }
                 }
             } catch (e) {
                 console.error('Update progress poll error:', e);
+            }
+        }, 500);
+    },
+
+    async startUpdateInstall() {
+        this.stopUpdatePolling();
+        const downloadArea = document.getElementById('update-download-area');
+        if (downloadArea) downloadArea.style.display = 'none';
+        const doneArea = document.getElementById('update-done-area');
+        if (doneArea) doneArea.style.display = 'none';
+        const progressArea = document.getElementById('update-progress-area');
+        if (progressArea) progressArea.style.display = 'block';
+        const bar = document.getElementById('update-progress-bar');
+        const text = document.getElementById('update-progress-text');
+        const pct = document.getElementById('update-progress-pct');
+        if (bar) bar.style.width = '95%';
+        if (text) text.textContent = '📦 正在解压并校验更新包...';
+        if (pct) pct.textContent = '校验中';
+
+        const showRestarting = () => {
+            this.stopUpdatePolling();
+            Modal.preventClose = true;
+            if (progressArea) progressArea.style.display = 'none';
+            const restartArea = document.getElementById('update-restarting-area');
+            if (restartArea) restartArea.style.display = 'block';
+        };
+
+        const showInstallError = (msg) => {
+            this.stopUpdatePolling();
+            Modal.preventClose = false;
+            if (progressArea) progressArea.style.display = 'none';
+            if (doneArea) doneArea.style.display = 'block';
+            const titleEl = document.getElementById('update-done-title');
+            const descEl = document.getElementById('update-done-desc');
+            const actionsEl = document.getElementById('update-done-actions');
+            if (titleEl) {
+                titleEl.textContent = '❌ 覆盖安装失败';
+                titleEl.style.color = '#ff3b30';
+            }
+            if (descEl) descEl.textContent = msg || '覆盖安装过程中出现异常，原有版本未受影响。';
+            if (actionsEl) {
+                actionsEl.innerHTML = `
+                    <button class="btn btn-primary" onclick="App.startUpdateInstall()" style="width: 100%;">🔄 重试覆盖安装</button>
+                    <button class="btn btn-secondary" onclick="App.openUpdateFolder()" style="width: 100%;">📂 打开下载目录</button>
+                `;
+            }
+        };
+
+        try {
+            await API.version.install();
+        } catch (e) {
+            const msg = (e && e.message) || '无法启动覆盖安装';
+            Toast.error('覆盖安装启动失败: ' + msg);
+            showInstallError(msg);
+            return;
+        }
+
+        let sawInstalling = false;
+        this._updatePollTimer = setInterval(async () => {
+            try {
+                const st = await API.version.progress();
+                if (st.status === 'extracting') {
+                    if (text) text.textContent = st.message || '📦 正在解压并校验更新包...';
+                    if (pct) pct.textContent = '校验中';
+                } else if (st.status === 'installing') {
+                    sawInstalling = true;
+                    if (bar) bar.style.width = '98%';
+                    if (text) text.textContent = st.message || '⚙️ 正在准备覆盖安装程序...';
+                    if (pct) pct.textContent = '安装中';
+                } else if (st.status === 'restarting') {
+                    sawInstalling = true;
+                    showRestarting();
+                } else if (st.status === 'error') {
+                    const msg = st.error || '未知错误';
+                    Toast.error('覆盖安装失败: ' + msg);
+                    showInstallError(msg);
+                }
+            } catch (e) {
+                if (sawInstalling) {
+                    showRestarting();
+                } else {
+                    console.error('Update install poll error:', e);
+                }
             }
         }, 500);
     },

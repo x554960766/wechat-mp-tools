@@ -46,23 +46,43 @@ const SettingsPage = {
                             <div class="form-hint">并发下载静态资源的线程数，建议设为 1-3，过高可能被微信限制</div>
                         </div>
 
-                        <div class="form-group" style="display: flex; flex-wrap: wrap; gap: 20px; margin-top: var(--spacing-md);">
-                            <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
-                                <input type="checkbox" id="setting-save-images" style="width: 18px; height: 18px; accent-color: var(--primary);" />
-                                <span>自动下载文章图片</span>
-                            </label>
-                            <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
-                                <input type="checkbox" id="setting-save-videos" style="width: 18px; height: 18px; accent-color: var(--primary);" />
-                                <span>自动下载文章视频</span>
-                            </label>
-                            <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
-                                <input type="checkbox" id="setting-save-markdown" style="width: 18px; height: 18px; accent-color: var(--primary);" />
-                                <span>自动导出 Markdown (.md)</span>
-                            </label>
-                            <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
-                                <input type="checkbox" id="setting-save-pdf" style="width: 18px; height: 18px; accent-color: var(--primary);" />
-                                <span>自动导出 PDF (.pdf)</span>
-                            </label>
+                        <div class="form-group" style="margin-top: var(--spacing-md);">
+                            <label class="form-label">公众号文章下载类型</label>
+                            <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px;">
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-html" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>离线 HTML (.html)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-images" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>文章图片 (media/)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-markdown" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>Markdown (.md)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-data-json" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>结构化数据 (data.json)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-pdf" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>PDF 文档 (.pdf)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-videos" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>文章视频 (media/)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-text" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>纯文本 (content.txt)</span>
+                                </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" id="setting-save-raw-html" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>原始 HTML (_raw.html)</span>
+                                </label>
+                            </div>
+                            <div class="form-hint">以上输出类型均可按需勾选配置；默认开启：离线 HTML、文章图片、Markdown、结构化数据 (data.json)，其余按需开启（metadata.json 始终保留用于历史索引与 RSS）。</div>
                         </div>
                     </div>
                 </div>
@@ -296,14 +316,11 @@ const SettingsPage = {
                             <input type="text" class="form-input" id="setting-rss-token" placeholder="自定义安全令牌密钥（留空则公开可读）" />
                             <div class="form-hint">设置后，RSS 订阅接口必须附加 ?token=xxx 才能拉取内容。前端复制订阅链接时会自动携带该令牌。</div>
                         </div>
-                        <div class="form-group" style="margin-top: var(--spacing-md);">
-                            <label class="form-label" for="setting-admin-password">Web 管理后台访问密码 (ADMIN_PASSWORD)</label>
-                            <input type="password" class="form-input" id="setting-admin-password" placeholder="留空则内网免密；设置后访问管理后台需输入密码" />
-                            <div class="form-hint">若将整个服务通过 Lucky 反代暴露至公网，强烈建议配置此密码（启用 HTTP Basic 密码保护），防止管理后台被未授权访问。</div>
-                        </div>
                     </div>
                 </div>
             </div>
+
+            ${typeof AdminUsers !== 'undefined' ? AdminUsers.renderCard() : ''}
 
             <div class="card" style="margin-top: var(--spacing-lg);">
                 <div class="card-body" style="display: flex; justify-content: space-between; align-items: center;">
@@ -321,11 +338,17 @@ const SettingsPage = {
 
     async init() {
         await this.loadSettings();
+        if (typeof AdminUsers !== 'undefined' && AdminUsers.visible()) {
+            AdminUsers.init();
+        }
     },
 
     /** SPA 路由复用缓存页时调用，重新从后端拉取最新设置 */
     async onShow() {
         await this.loadSettings();
+        if (typeof AdminUsers !== 'undefined' && AdminUsers.visible()) {
+            AdminUsers.init();
+        }
     },
 
     destroy() {
@@ -348,10 +371,14 @@ const SettingsPage = {
     populateUI(data) {
         const dirInput = document.getElementById('setting-download-dir');
         const concurrentInput = document.getElementById('setting-concurrent');
+        const saveHtmlCheck = document.getElementById('setting-save-html');
         const saveImagesCheck = document.getElementById('setting-save-images');
         const saveVideosCheck = document.getElementById('setting-save-videos');
         const saveMarkdownCheck = document.getElementById('setting-save-markdown');
         const savePdfCheck = document.getElementById('setting-save-pdf');
+        const saveTextCheck = document.getElementById('setting-save-text');
+        const saveRawHtmlCheck = document.getElementById('setting-save-raw-html');
+        const saveDataJsonCheck = document.getElementById('setting-save-data-json');
         const delayRange = document.getElementById('setting-delay-range');
         const delayInput = document.getElementById('setting-delay');
         const pageSizeInput = document.getElementById('setting-page-size');
@@ -369,7 +396,6 @@ const SettingsPage = {
         const rssUploadUrl = document.getElementById('setting-rss-upload-url');
         const rssBaseUrl = document.getElementById('setting-rss-base-url');
         const rssToken = document.getElementById('setting-rss-token');
-        const adminPassword = document.getElementById('setting-admin-password');
         
         const biliQuality = document.getElementById('setting-bili-quality');
         const biliDanmaku = document.getElementById('setting-bili-danmaku');
@@ -386,10 +412,14 @@ const SettingsPage = {
         if (douyinBgm) douyinBgm.checked = data.save_douyin_bgm !== false;
         if (dirInput) dirInput.value = data.download_dir || '';
         if (concurrentInput) concurrentInput.value = data.concurrent_downloads || 1;
-        if (saveImagesCheck) saveImagesCheck.checked = data.auto_save_images !== undefined ? !!data.auto_save_images : true;
-        if (saveVideosCheck) saveVideosCheck.checked = data.auto_save_videos !== undefined ? !!data.auto_save_videos : true;
-        if (saveMarkdownCheck) saveMarkdownCheck.checked = data.save_markdown !== undefined ? !!data.save_markdown : true;
-        if (savePdfCheck) savePdfCheck.checked = data.save_pdf !== undefined ? !!data.save_pdf : true;
+        if (saveHtmlCheck) saveHtmlCheck.checked = data.save_html !== false;
+        if (saveImagesCheck) saveImagesCheck.checked = data.auto_save_images !== false;
+        if (saveMarkdownCheck) saveMarkdownCheck.checked = data.save_markdown !== false;
+        if (savePdfCheck) savePdfCheck.checked = data.save_pdf === true;
+        if (saveVideosCheck) saveVideosCheck.checked = data.auto_save_videos === true;
+        if (saveTextCheck) saveTextCheck.checked = data.save_text === true;
+        if (saveRawHtmlCheck) saveRawHtmlCheck.checked = data.save_raw_html === true;
+        if (saveDataJsonCheck) saveDataJsonCheck.checked = data.save_data_json !== false;
         if (delayInput) delayInput.value = data.request_delay || 0.8;
         if (delayRange) delayRange.value = data.request_delay || 0.8;
         if (pageSizeInput) pageSizeInput.value = data.page_size || 10;
@@ -422,7 +452,6 @@ const SettingsPage = {
         if (rssUploadUrl) rssUploadUrl.value = data.rss_upload_url || '';
         if (rssBaseUrl) rssBaseUrl.value = data.rss_base_url || '';
         if (rssToken) rssToken.value = data.rss_token || '';
-        if (adminPassword) adminPassword.value = data.admin_password || '';
         
         if (biliQuality) biliQuality.value = data.bili_video_quality || '1080p';
         if (biliDanmaku) biliDanmaku.checked = data.media_bili_danmaku === true;
@@ -586,10 +615,14 @@ const SettingsPage = {
     async saveSettings() {
         const dirInput = document.getElementById('setting-download-dir');
         const concurrentInput = document.getElementById('setting-concurrent');
+        const saveHtmlCheck = document.getElementById('setting-save-html');
         const saveImagesCheck = document.getElementById('setting-save-images');
         const saveVideosCheck = document.getElementById('setting-save-videos');
         const saveMarkdownCheck = document.getElementById('setting-save-markdown');
         const savePdfCheck = document.getElementById('setting-save-pdf');
+        const saveTextCheck = document.getElementById('setting-save-text');
+        const saveRawHtmlCheck = document.getElementById('setting-save-raw-html');
+        const saveDataJsonCheck = document.getElementById('setting-save-data-json');
         const delayInput = document.getElementById('setting-delay');
         const pageSizeInput = document.getElementById('setting-page-size');
         const maxArticlesInput = document.getElementById('setting-max-articles');
@@ -606,7 +639,6 @@ const SettingsPage = {
         const rssUploadUrl = document.getElementById('setting-rss-upload-url');
         const rssBaseUrl = document.getElementById('setting-rss-base-url');
         const rssToken = document.getElementById('setting-rss-token');
-        const adminPassword = document.getElementById('setting-admin-password');
         
         const biliQuality = document.getElementById('setting-bili-quality');
         const biliDanmaku = document.getElementById('setting-bili-danmaku');
@@ -630,14 +662,33 @@ const SettingsPage = {
             }
         }
 
+        const hasAnyFormat = [
+            saveHtmlCheck,
+            saveImagesCheck,
+            saveMarkdownCheck,
+            savePdfCheck,
+            saveVideosCheck,
+            saveTextCheck,
+            saveRawHtmlCheck,
+            saveDataJsonCheck,
+        ].some(el => el && el.checked);
+        if (!hasAnyFormat) {
+            Toast.warning('请至少选择一种公众号下载类型');
+            return;
+        }
+
         const settings = {
             ...this.settings,
             download_dir: dirInput.value.trim(),
             concurrent_downloads: parseInt(concurrentInput.value) || 1,
-            auto_save_images: saveImagesCheck.checked,
-            auto_save_videos: saveVideosCheck.checked,
+            save_html: saveHtmlCheck ? saveHtmlCheck.checked : true,
+            auto_save_images: saveImagesCheck ? saveImagesCheck.checked : true,
+            auto_save_videos: saveVideosCheck ? saveVideosCheck.checked : false,
             save_markdown: saveMarkdownCheck ? saveMarkdownCheck.checked : true,
-            save_pdf: savePdfCheck ? savePdfCheck.checked : true,
+            save_pdf: savePdfCheck ? savePdfCheck.checked : false,
+            save_text: saveTextCheck ? saveTextCheck.checked : false,
+            save_raw_html: saveRawHtmlCheck ? saveRawHtmlCheck.checked : false,
+            save_data_json: saveDataJsonCheck ? saveDataJsonCheck.checked : true,
             request_delay: request_delay,
             page_size: parseInt(pageSizeInput.value) || 10,
             max_articles: parseInt(maxArticlesInput.value) || 50,
@@ -659,7 +710,6 @@ const SettingsPage = {
             rss_upload_url: rssUploadUrl ? rssUploadUrl.value.trim() : '',
             rss_base_url: rssBaseUrl ? rssBaseUrl.value.trim() : '',
             rss_token: rssToken ? rssToken.value.trim() : '',
-            admin_password: adminPassword ? adminPassword.value.trim() : '',
             bili_video_quality: biliQuality ? biliQuality.value : '1080p',
             save_media_text: document.getElementById('setting-media-text')?.checked === true,
             media_use_folders: document.getElementById('setting-media-folders')?.checked === true,
@@ -693,8 +743,14 @@ const SettingsPage = {
                 max_retries: 3,
                 request_delay: 0.8,
                 concurrent_downloads: 1,
+                save_html: true,
                 auto_save_images: true,
-                auto_save_videos: true,
+                save_markdown: true,
+                save_pdf: false,
+                auto_save_videos: false,
+                save_text: false,
+                save_raw_html: false,
+                save_data_json: true,
                 device_id: '公众号_caiji100',
                 rss_start_hour: 0,
                 rss_start_minute: 0,
@@ -706,7 +762,6 @@ const SettingsPage = {
                 rss_upload_url: '',
                 rss_base_url: '',
                 rss_token: '',
-                admin_password: '',
                 bili_video_quality: '1080p',
                 save_media_text: false,
                 media_use_folders: false,

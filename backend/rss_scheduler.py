@@ -10,8 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import base64
 import binascii
+import html
 import json
 import random
+import re
 import requests
 from pathlib import Path
 
@@ -294,10 +296,54 @@ class RssScheduler:
         return deduped
 
     def _read_downloaded_article_data(self, article_dir: str, fallback: dict) -> dict | None:
-        data_path = Path(article_dir) / "data.json"
-        data = load_json(data_path, {})
-        if isinstance(data, dict) and data:
-            return data
+        if article_dir:
+            art_dir = Path(article_dir)
+            data = load_json(art_dir / "data.json", {})
+            if isinstance(data, dict) and data:
+                return data
+
+            if art_dir.is_dir():
+                meta = load_json(art_dir / "metadata.json", {})
+                if not isinstance(meta, dict):
+                    meta = {}
+
+                content = ""
+                preferred_html = art_dir / f"{art_dir.name}.html"
+                html_candidates = sorted(
+                    f for f in art_dir.glob("*.html") if not f.name.endswith(("_raw.html", ".bak"))
+                )
+                html_path = preferred_html if preferred_html.is_file() else (html_candidates[0] if html_candidates else None)
+                if html_path is not None:
+                    raw_html = html_path.read_text(encoding="utf-8", errors="replace")
+                    start = re.search(r'<div id="js_content"[^>]*>', raw_html)
+                    if start:
+                        end = raw_html.rfind("</div>")
+                        content = raw_html[start.end():end if end > start.end() else None].strip()
+                    else:
+                        body_m = re.search(r"<body[^>]*>(.*)</body>", raw_html, re.IGNORECASE | re.DOTALL)
+                        content = (body_m.group(1) if body_m else raw_html).strip()
+                elif (art_dir / "content.txt").is_file():
+                    text = (art_dir / "content.txt").read_text(encoding="utf-8", errors="replace")
+                    content = "\n".join(f"<p>{html.escape(ln)}</p>" for ln in text.splitlines() if ln.strip())
+                else:
+                    md_files = sorted(art_dir.glob("*.md"))
+                    if md_files:
+                        md_text = md_files[0].read_text(encoding="utf-8", errors="replace")
+                        content = "\n".join(f"<p>{html.escape(ln)}</p>" for ln in md_text.splitlines() if ln.strip())
+
+                title = meta.get("title") or fallback.get("title") or ""
+                url = meta.get("url") or fallback.get("url") or ""
+                if content or (title and url):
+                    return {
+                        "source": meta.get("source") or fallback.get("source") or "",
+                        "author": meta.get("author") or "",
+                        "title": title,
+                        "url": url,
+                        "cover_url": meta.get("cover_url") or fallback.get("cover_url") or "",
+                        "publish_time": meta.get("publish_time") or fallback.get("publish_time") or 0,
+                        "content": content,
+                    }
+
         if fallback.get("title") and fallback.get("url"):
             return fallback
         return None
@@ -827,6 +873,12 @@ class RssScheduler:
                                     existing_history_item["digest"] = result.get("digest")
                                 if result.get("publish_time"):
                                     existing_history_item["publish_time"] = result["publish_time"]
+                                if "has_html" in result:
+                                    existing_history_item["has_html"] = bool(result["has_html"])
+                                if "has_markdown" in result:
+                                    existing_history_item["has_markdown"] = bool(result["has_markdown"])
+                                if "has_pdf" in result:
+                                    existing_history_item["has_pdf"] = bool(result["has_pdf"])
                         else:
                             existing_history_item = {
                                 "title": result.get("title") or title,
@@ -839,6 +891,9 @@ class RssScheduler:
                                 "cover_url": result.get("cover_url") or art.get("cover", ""),
                                 "digest": result.get("digest") or art.get("digest", ""),
                                 "publish_time": result.get("publish_time") or art.get("update_time", int(time.time())),
+                                "has_html": result.get("has_html", True),
+                                "has_markdown": result.get("has_markdown", False),
+                                "has_pdf": result.get("has_pdf", False),
                             }
                             history.append(existing_history_item)
                             if norm_link:

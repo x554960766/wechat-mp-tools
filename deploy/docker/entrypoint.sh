@@ -6,6 +6,7 @@ set -e
 
 PORT="${PORT:-5200}"
 APP_ENTRY="${APP_ENTRY:-app_mp.py}"
+export WMP_SERVER_MODE="${WMP_SERVER_MODE:-1}"
 
 mkdir -p /app/data 2>/dev/null || true
 

@@ -75,6 +75,7 @@ hiddenimports = [
     'itsdangerous',
     'backend',
     'backend.config',
+    'backend.admin_auth',
     'backend.auth',
     'backend.accounts',
     'backend.account_pool',
