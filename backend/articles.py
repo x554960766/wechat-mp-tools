@@ -185,7 +185,7 @@ def _check_is_original(it: dict, mp_i: dict) -> bool:
     return False
 
 
-def _resolve_review_info(review_id: str, headers: dict) -> dict:
+def _resolve_review_info(review_id: str, headers: dict, account_id: str | None = None) -> dict:
     """通过微信读书 review/single 接口动态解析推文详情 (短链 doc_url、真实发布时间、原创标记等)"""
     if not review_id:
         return {}
@@ -209,7 +209,22 @@ def _resolve_review_info(review_id: str, headers: dict) -> dict:
     try:
         url = f"https://i.weread.qq.com/review/single?reviewId={review_id}"
         s = get_weread_session()
-        resp = s.get(url, headers=headers, timeout=6)
+        req_headers = headers or {}
+        req_acc_id = account_id
+        resp = s.get(url, headers=req_headers, timeout=6)
+        if resp.status_code == 401 and req_acc_id:
+            account_pool.report(
+                req_acc_id,
+                status_code=401,
+                expected_access_token=req_headers.get("accessToken"),
+            )
+            try:
+                _new_acc, _new_vid, _new_tok, new_h = borrow_weread_session()
+                from backend.weread_signer import sanitize_apk_headers
+                req_headers = sanitize_apk_headers(new_h)
+                resp = s.get(url, headers=req_headers, timeout=6)
+            except Exception:
+                pass
         if resp.status_code == 200:
             data = resp.json()
             r_data = data.get("review") or {}
@@ -282,6 +297,7 @@ def _fetch_articles_page(
     *,
     allow_cover_fallback: bool = True,
     wait_on_rate_limit: bool = False,
+    bypass_cache: bool = False,
 ) -> tuple:
     """使用微信读书官方推文聚合引擎获取文章列表 (articles, total_count, can_continue)
     1. 统一 401 静默自愈续期通道，遇到凭据过期自动换取最新 token
@@ -483,7 +499,8 @@ def _fetch_articles_page(
     # ── 1. 优先尝试从 mp/chapters 获取分页推文列表 (官方标准分页推文接口) ──
     raw_items = []
     # 遵循官方客户端机制：先查二级内存缓存，避免用户或自动化任务短时间内重复请求导致的 -2014 网关频控
-    cached_chap = get_cached_chapters(book_id, begin, 0, count=count)
+    # 定时 RSS 轮询等场景传 bypass_cache=True 穿透内存缓存，避免错过刚发布的新推文
+    cached_chap = None if bypass_cache else get_cached_chapters(book_id, begin, 0, count=count)
     if cached_chap and isinstance(cached_chap, dict):
         raw_items = cached_chap.get("data") or cached_chap.get("chapters") or cached_chap.get("list") or []
         # 微信读书 mp/chapters 常省略 hasMore；不能把“不足 20 篇”当成结束。
@@ -506,10 +523,11 @@ def _fetch_articles_page(
                     else:
                         active_headers = h_chap or active_headers
                         active_acc_id = acc_chap or active_acc_id
-                        # 写入二级缓存 (首页 TTL 60秒，翻页 TTL 300秒)
-                        ttl = 60 if begin == 0 else 300
-                        set_cached_chapters(book_id, begin, 0, data, ttl=ttl, count=count)
                         raw_items = data.get("data") or data.get("chapters") or data.get("list") or []
+                        # 不缓存未明确结束的空页，避免上游瞬时异常或空响应污染内存缓存
+                        if raw_items or data.get("hasMore") is False:
+                            ttl = 60 if begin == 0 else 300
+                            set_cached_chapters(book_id, begin, 0, data, ttl=ttl, count=count)
                         # 微信读书 mp/chapters 常省略 hasMore；不能把“不足 20 篇”当成结束。
                         # 只有显式 hasMore=false 或后续空页才真正停止翻页。
                         has_more = bool(data.get("hasMore", len(raw_items) > 0))
@@ -554,7 +572,7 @@ def _fetch_articles_page(
                 cdata = resp_cov.json()
                 rid = cdata.get("reviewId", "")
                 if rid:
-                    info = _resolve_review_info(rid, active_headers or {})
+                    info = _resolve_review_info(rid, active_headers or {}, account_id=active_acc_id)
                     t_cov = info.get("title") or cdata.get("title", "")
                     doc_u = info.get("doc_url") or _resolve_review_doc_url(rid, active_headers or {})
                     cov_time = info.get("create_time") or cdata.get("createTime") or cdata.get("updateTime") or 0
@@ -603,27 +621,30 @@ def _fetch_articles_page(
             )
 
             is_orig = _check_is_original(it, mp_i)
+            item_title = mp_i.get("title") or it.get("title") or ""
 
-            # 若短链缺失或时间戳未知，通过 review/single 动态反查补齐
-            if (not doc_u or not c_time) and rid:
-                rev_info = _resolve_review_info(rid, active_headers or {})
+            # 若短链、时间戳或标题缺失，通过 review/single 动态反查补齐
+            if (not doc_u or not c_time or not item_title) and rid:
+                rev_info = _resolve_review_info(rid, active_headers or {}, account_id=active_acc_id)
                 if not doc_u:
                     doc_u = rev_info.get("doc_url", "")
                 if not c_time:
                     c_time = rev_info.get("create_time", 0)
                 if not is_orig:
                     is_orig = rev_info.get("is_original", False)
+                if not item_title:
+                    item_title = rev_info.get("title", "")
 
-            return doc_u, int(c_time or 0), is_orig
+            return doc_u, int(c_time or 0), is_orig, item_title
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(1, len(raw_items)))) as ex:
             metas = list(ex.map(_get_item_meta, raw_items))
 
-        for it, (doc_u, create_t, is_orig) in zip(raw_items, metas):
+        for it, (doc_u, create_t, is_orig, item_title) in zip(raw_items, metas):
             mp_i = it.get("mpInfo") or it.get("review") or {}
             if isinstance(mp_i, dict) and "mpInfo" in mp_i:
                 mp_i = mp_i.get("mpInfo", {})
-            title = mp_i.get("title") or it.get("title") or ""
+            title = item_title or mp_i.get("title") or it.get("title") or ""
             if not title:
                 continue
             if keyword and keyword.lower() not in title.lower():
@@ -1037,6 +1058,40 @@ def _refresh_article_cache(fakeid, keyword, cache, account_name, from_article_id
         source="upstream",
     )
     return updated, pages_fetched, len(new_items), found_existing
+
+
+def merge_articles_into_list_cache(fakeid: str, account_name: str, articles: list) -> int:
+    """将 RSS 轮询新拉到的文章合并进 SQLite 全量列表缓存（keyword=''），零额外上游请求。"""
+    if not fakeid or not articles:
+        return 0
+    cache = get_article_list_cache(fakeid, "")
+    if not cache:
+        return 0
+    db_articles = list(cache.get("articles") or [])
+    known_keys = {_cache_article_key(it) for it in db_articles if _cache_article_key(it)}
+    fresh = []
+    seen_fresh = set()
+    for it in articles:
+        key = _cache_article_key(it)
+        if not key or key in known_keys or key in seen_fresh:
+            continue
+        seen_fresh.add(key)
+        fresh.append(it)
+    if not fresh:
+        return 0
+    merged = fresh + db_articles
+    can_continue = bool(cache.get("buffer_can_continue"))
+    save_article_list_cache(
+        fakeid,
+        "",
+        articles=merged,
+        account_name=account_name or cache.get("account_name", ""),
+        total=len(merged) + (100 if can_continue else 0),
+        buffer_begin=int(cache.get("buffer_begin") or 0),
+        buffer_can_continue=can_continue,
+        source="rss_sync",
+    )
+    return len(fresh)
 
 
 @articles_bp.route("/list/<fakeid>", methods=["GET"])
@@ -1514,7 +1569,12 @@ def download_by_url():
             from backend.account_pool import borrow_weread_session, get_weread_session
             acc_id, vid, tok, h = borrow_weread_session()
             s = get_weread_session()
-            res = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": long_urls_to_resolve}, headers=h, timeout=8).json()
+            resp = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": long_urls_to_resolve}, headers=h, timeout=8)
+            if getattr(resp, "status_code", None) == 401:
+                account_pool.report(acc_id, status_code=401, expected_access_token=tok)
+                acc_id, vid, tok, h = borrow_weread_session()
+                resp = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": long_urls_to_resolve}, headers=h, timeout=8)
+            res = resp.json() if getattr(resp, "status_code", 200) == 200 else {}
             for r_item in res.get("reviewIds", []):
                 orig_u = r_item.get("url", "")
                 rid = r_item.get("reviewId", "")
@@ -1911,7 +1971,10 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
 
             for attempt in range(1, max_retries + 1):
                 try:
-                    result = download_single_article(link, out_dir, title, review_id=review_id)
+                    result = download_single_article(
+                link, out_dir, title, review_id=review_id,
+                publish_time_hint=article.get("update_time") or article.get("publish_time") or 0,
+            )
                     if result.get("success"):
                         success = True
                         break
@@ -2043,7 +2106,10 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
     result = {}
     for attempt in range(1, max_retries + 1):
         try:
-            result = download_single_article(link, out_dir, title, review_id=review_id)
+            result = download_single_article(
+                link, out_dir, title, review_id=review_id,
+                publish_time_hint=article.get("update_time") or article.get("publish_time") or 0,
+            )
             if result.get("success"):
                 success = True
                 break
@@ -2179,17 +2245,18 @@ def _do_range_download(
                     pass
 
                 if not is_exist:
+                    norm_link = normalize_wechat_url(link) if link else ""
                     for h_item in history:
                         if not isinstance(h_item, dict):
                             continue
-                        h_link = h_item.get("link", "")
+                        h_link = normalize_wechat_url(h_item.get("link", "")) if h_item.get("link") else ""
                         h_title = h_item.get("title", "")
                         h_path = h_item.get("path")
-                        if (h_link and h_link == link) or (h_title and h_title == title and h_item.get("account") == account_name):
-                            if h_item.get("success") and h_path and Path(h_path).exists():
-                                is_exist = True
-                                existing_path = h_path
-                                break
+                        matched = bool(h_link and h_link == norm_link) if norm_link else bool(h_title and h_title == title and h_item.get("account") == account_name)
+                        if matched and h_item.get("success") and h_path and Path(h_path).exists():
+                            is_exist = True
+                            existing_path = h_path
+                            break
 
                 if is_exist:
                     with _download_lock:
@@ -2361,14 +2428,16 @@ def _do_collect_latest(task_id: str, targets: list, limit: int = 50, skip_existi
                         pass
 
                     if not is_exist:
+                        norm_link = normalize_wechat_url(link) if link else ""
                         for h in history:
                             if not isinstance(h, dict):
                                 continue
-                            if (h.get("link") and h.get("link") == link) or (h.get("title") and h.get("title") == title and h.get("account") == account_name):
-                                if h.get("success") and h.get("path") and Path(h.get("path")).exists():
-                                    is_exist = True
-                                    existing_path = h.get("path")
-                                    break
+                            h_link = normalize_wechat_url(h.get("link", "")) if h.get("link") else ""
+                            matched = bool(h_link and h_link == norm_link) if norm_link else bool(h.get("title") and h.get("title") == title and h.get("account") == account_name)
+                            if matched and h.get("success") and h.get("path") and Path(h.get("path")).exists():
+                                is_exist = True
+                                existing_path = h.get("path")
+                                break
                     if is_exist:
                         with _download_lock:
                             task = _download_tasks.get(task_id, {})

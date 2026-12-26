@@ -19,12 +19,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs, quote, unquote
-from html import unescape
+from html import escape, unescape
 from html.parser import HTMLParser
 
 from backend.config import (
     DEFAULT_HEADERS, get_proxies_dict, get_settings, report_proxy_status
 )
+from backend.media_output import SHANGHAI
 from backend.wechat_url import normalize_wechat_short_url, short_id_from_review_id
 from backend.avatar_cache import extract_account_avatar, extract_avatar_account_id
 from backend.request_profile import (
@@ -78,6 +79,42 @@ MPVIDEO_RE = re.compile(r'(?:https?:)?//mpvideo\.qpic\.cn/[^"\'\s<>]+?\.mp4(?:\?
 def sanitize(name: str, mx: int = 60) -> str:
     """清理文件名"""
     return re.sub(r'[\\/*?:"<>|]', "_", name.strip())[:mx].rstrip("_") or "article"
+
+
+def _valid_publish_timestamp(value) -> int:
+    """校验并规范化 Unix 秒级发布时间戳；拒绝 0 或明显占位值。"""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        ts = float(str(value).strip())
+        if ts >= 100_000_000_000:
+            ts /= 1000.0
+        ts_int = int(ts)
+        return ts_int if 946684800 <= ts_int <= 4102444800 else 0
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _format_publish_time(value, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """按 Asia/Shanghai 格式化文章发布时间；无有效时间时返回空串。"""
+    ts = _valid_publish_timestamp(value)
+    if ts:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(SHANGHAI).strftime(fmt)
+    if isinstance(value, str):
+        text = value.strip()
+        if text and text != "0":
+            return text
+    return ""
+
+
+def _build_article_file_base(safe_title: str, publish_time, include_time: bool) -> str:
+    """根据配置决定目录与文档基名：关闭保持原样，开启为 标题_YYYY-MM-DD_HHMM。"""
+    if not include_time:
+        return safe_title
+    stamp = _format_publish_time(publish_time, "%Y-%m-%d_%H%M")
+    if stamp and re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{4}", stamp):
+        return f"{safe_title}_{stamp}"
+    return safe_title
 
 
 class HTMLToMarkdownParser(HTMLParser):
@@ -375,16 +412,9 @@ def html_to_markdown(html_content: str, meta: dict = None, media_map: dict = Non
             header_parts.append('  '.join(author_info) + '\n\n')
 
         date_info = []
-        publish_time = meta.get('publish_time')
-        if publish_time:
-            try:
-                if isinstance(publish_time, (int, float)):
-                    dt = datetime.fromtimestamp(publish_time)
-                    date_info.append(f"_{dt.strftime('%Y年%m月%d日 %H:%M')}_")
-                elif isinstance(publish_time, str):
-                    date_info.append(f"_{publish_time}_")
-            except Exception:
-                pass
+        publish_time_str = _format_publish_time(meta.get('publish_time'), '%Y年%m月%d日 %H:%M')
+        if publish_time_str:
+            date_info.append(f"_{publish_time_str}_")
         if date_info:
             header_parts.append(' '.join(date_info) + '\n\n')
 
@@ -950,7 +980,7 @@ def resolve_canonical_short_url(url: str, review_id: str = "") -> str:
         s = get_weread_session()
         resp = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": [url]}, headers=h, timeout=6)
         if getattr(resp, "status_code", None) == 401:
-            account_pool.refresh_account(acc_id)
+            account_pool.report(acc_id, status_code=401, expected_access_token=tok)
             acc_id, vid, tok, h = borrow_weread_session()
             resp = s.post("https://i.weread.qq.com/mp/getreviewid", json={"urls": [url]}, headers=h, timeout=6)
         if getattr(resp, "status_code", 200) == 200:
@@ -1049,30 +1079,35 @@ def fetch_via_weread_content(review_id: str) -> tuple[str, bool]:
     if not review_id:
         return "", False
     try:
-        from backend.account_pool import borrow_weread_session, get_weread_session
-        acc_id, vid, tok, h = borrow_weread_session()
+        from backend.account_pool import account_pool, borrow_weread_session, get_weread_session
         s = get_weread_session()
-        cookie_str = h.get("Cookie") or (f"wr_vid={vid}; wr_skey={tok}" if vid and tok else "")
-        web_h = {
-            "Cookie": cookie_str,
-            "User-Agent": DEFAULT_HEADERS.get("User-Agent", ""),
-            "Referer": "https://weread.qq.com/",
-            "Origin": "https://weread.qq.com",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        }
-        s.cookies.clear()
-        resp = s.get(
-            "https://weread.qq.com/web/mp/content",
-            params={"reviewId": review_id},
-            headers=web_h,
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            html = resp.text
-            if 'id="js_content"' in html or 'class="rich_media_content"' in html:
-                return html, True
-        logger.warning("[WeRead Content] review_id=%s 返回 status=%s 或缺少正文", review_id, resp.status_code)
+        for attempt in range(2):
+            acc_id, vid, tok, h = borrow_weread_session()
+            cookie_str = h.get("Cookie") or (f"wr_vid={vid}; wr_skey={tok}" if vid and tok else "")
+            web_h = {
+                "Cookie": cookie_str,
+                "User-Agent": DEFAULT_HEADERS.get("User-Agent", ""),
+                "Referer": "https://weread.qq.com/",
+                "Origin": "https://weread.qq.com",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            }
+            s.cookies.clear()
+            resp = s.get(
+                "https://weread.qq.com/web/mp/content",
+                params={"reviewId": review_id},
+                headers=web_h,
+                timeout=15,
+            )
+            if resp.status_code == 401 and attempt == 0:
+                account_pool.report(acc_id, status_code=401, expected_access_token=tok)
+                continue
+            if resp.status_code == 200:
+                html = resp.text
+                if 'id="js_content"' in html or 'class="rich_media_content"' in html:
+                    return html, True
+            logger.warning("[WeRead Content] review_id=%s 返回 status=%s 或缺少正文", review_id, resp.status_code)
+            break
     except Exception as e:
         logger.warning("[WeRead Content] 通过 review_id=%s 拉取全文失败: %s", review_id, e)
     return "", False
@@ -1250,12 +1285,26 @@ def _dir_has_downloaded_article(art_dir: Path) -> bool:
     )
 
 
-def _wrap_article_html(title: str, body_html: str) -> str:
+def _wrap_article_html(title: str, body_html: str, meta: dict = None) -> str:
+    meta_html = ""
+    if isinstance(meta, dict):
+        parts = []
+        source = str(meta.get("source") or "").strip()
+        author = str(meta.get("author") or "").strip()
+        pub_str = _format_publish_time(meta.get("publish_time"), "%Y-%m-%d %H:%M")
+        if source:
+            parts.append(f"公众号：{escape(source)}")
+        if author and author != source:
+            parts.append(f"作者：{escape(author)}")
+        if pub_str:
+            parts.append(f"发布时间：{escape(pub_str)}")
+        if parts:
+            meta_html = f'<div class="article-meta">{" &nbsp;·&nbsp; ".join(parts)}</div>\n'
     return (
         '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
         '  <meta charset="UTF-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-        f'  <title>{title}</title>\n'
+        f'  <title>{escape(title)}</title>\n'
         '  <style>\n'
         '    @page { margin: 15mm 12mm; size: A4; }\n'
         '    body { max-width: 720px; margin: 0 auto; padding: 20px;\n'
@@ -1265,6 +1314,7 @@ def _wrap_article_html(title: str, body_html: str) -> str:
         '                 page-break-inside: avoid; break-inside: avoid; border-radius: 4px; }\n'
         '    h1, h2, h3, h4, h5, h6 { page-break-after: avoid; break-after: avoid; color: #111; }\n'
         '    h1 { font-size: 24px; margin-bottom: 16px; }\n'
+        '    .article-meta { color: #666; font-size: 13px; margin: -6px 0 20px; padding-bottom: 12px; border-bottom: 1px solid #eee; }\n'
         '    blockquote { margin: 14px 0; padding: 10px 16px; background: #f8f9fa; border-left: 4px solid #07c160; color: #555; }\n'
         '    table { width: 100%; border-collapse: collapse; margin: 15px 0; }\n'
         '    th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }\n'
@@ -1273,13 +1323,21 @@ def _wrap_article_html(title: str, body_html: str) -> str:
         '    pre { padding: 12px; overflow-x: auto; line-height: 1.5; }\n'
         '    #js_content, .rich_media_content { visibility: visible !important; }\n'
         '  </style>\n</head>\n<body>\n'
-        f'<h1>{title}</h1>\n'
+        f'<h1>{escape(title)}</h1>\n'
+        f'{meta_html}'
         '<div id="js_content">\n' + body_html + '\n</div>\n'
         '</body>\n</html>'
     )
 
 
-def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redirect_depth: int = 0, review_id: str = "") -> dict:
+def download_single_article(
+    url: str,
+    out_dir: Path,
+    title_hint: str = "",
+    _redirect_depth: int = 0,
+    review_id: str = "",
+    publish_time_hint=0,
+) -> dict:
     """
     下载单篇文章 (具备三级抗风控抓取能力)
 
@@ -1303,6 +1361,7 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     save_text = bool(settings.get("save_text", False))
     save_raw_html = bool(settings.get("save_raw_html", False))
     save_data_json = bool(settings.get("save_data_json", True))
+    include_time_in_name = bool(settings.get("mp_filename_include_time", False))
 
     safe_title = sanitize(title_hint) if title_hint else "article"
     art_dir = out_dir / safe_title
@@ -1381,7 +1440,11 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
             original_url = clean_wechat_article_url(original_url)
             if art_dir.exists():
                 shutil.rmtree(art_dir, ignore_errors=True)
-            return download_single_article(original_url, out_dir, title_hint, _redirect_depth=_redirect_depth + 1)
+            return download_single_article(
+                original_url, out_dir, title_hint,
+                _redirect_depth=_redirect_depth + 1,
+                publish_time_hint=publish_time_hint,
+            )
 
     # 提取封面 URL、描述和发布时间
     cover_url = ""
@@ -1411,15 +1474,19 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         for k, v in replacements.items():
             digest = digest.replace(k, v)
 
-    publish_time = int(datetime.now(timezone.utc).timestamp())
-    # 提取微信文章中的发布时间戳 ct
+    # 提取微信文章中的发布时间戳 ct；拒绝 "0"/占位值覆盖有效兜底时间戳
+    publish_time = 0
     ct_match = re.search(r'\bct\s*=\s*["\']?(\d+)["\']?', raw_html)
     if ct_match:
-        publish_time = int(ct_match.group(1))
-    else:
+        publish_time = _valid_publish_timestamp(ct_match.group(1))
+    if not publish_time:
         pt_match = re.search(r'\bpublish_time\s*=\s*["\']?(\d+)["\']?', raw_html)
         if pt_match:
-            publish_time = int(pt_match.group(1))
+            publish_time = _valid_publish_timestamp(pt_match.group(1))
+    if not publish_time:
+        publish_time = _valid_publish_timestamp(publish_time_hint)
+    if not publish_time:
+        publish_time = int(datetime.now(timezone.utc).timestamp())
 
     # 从 HTML 提取标题，增加多路 Fallback 兜底（属性顺序无关）
     page_title = ""
@@ -1440,12 +1507,38 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     if page_title:
         safe_title = sanitize(page_title)
 
-    art_dir = out_dir / safe_title
+    # 提取公众号 source 与作者名字（提前提取以便 HTML/PDF/TXT 均包含发布时间与来源）
+    source = ""
+    nickname_match = re.search(r'\bnickname\s*=\s*["\']([^"\']+)["\']', raw_html)
+    if nickname_match:
+        source = unescape(nickname_match.group(1)).strip()
+    if not source:
+        nickname_match = re.search(r'class="profile_nickname"[^>]*>([^<]+)<', raw_html)
+        if nickname_match:
+            source = unescape(nickname_match.group(1)).strip()
+    if not source:
+        nickname_match = re.search(r'id="js_name"[^>]*>([^<]+)<', raw_html)
+        if nickname_match:
+            source = unescape(nickname_match.group(1)).strip()
+    if not source or out_dir.name != "url_download":
+        source = out_dir.name
+
+    author = ""
+    author_match = re.search(r'\bauthor\s*=\s*["\']([^"\']+)["\']', raw_html)
+    if author_match:
+        author = unescape(author_match.group(1)).strip()
+    if not author:
+        author_match = re.search(r'class="rich_media_meta rich_media_meta_text"[^>]*>([^<]+)<', raw_html)
+        if author_match:
+            author = unescape(author_match.group(1)).strip()
+
+    file_base = _build_article_file_base(safe_title, publish_time, include_time_in_name)
+    art_dir = out_dir / file_base
     if _dir_has_downloaded_article(art_dir):
         counter = 1
-        while _dir_has_downloaded_article(out_dir / f"{safe_title}_{counter}"):
+        while _dir_has_downloaded_article(out_dir / f"{file_base}_{counter}"):
             counter += 1
-        art_dir = out_dir / f"{safe_title}_{counter}"
+        art_dir = out_dir / f"{file_base}_{counter}"
 
     art_dir.mkdir(parents=True, exist_ok=True)
     media_dir = art_dir / "media"
@@ -1602,13 +1695,21 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     # 同时处理 data-src -> src 替换
     localized = re.sub(r'data-src="([^"]*)"', r'src="\1"', localized)
 
+    doc_meta = {
+        "title": page_title or safe_title,
+        "author": author,
+        "source": source,
+        "cover_url": cover_url,
+        "publish_time": publish_time,
+    }
+
     # 生成离线 HTML（开启离线 HTML 或需要导出 PDF 时构建）
     html_path = None
     full_html = ""
     if save_html or save_pdf:
-        full_html = _wrap_article_html(safe_title, localized)
+        full_html = _wrap_article_html(page_title or safe_title, localized, meta=doc_meta)
     if save_html:
-        html_path = art_dir / f"{safe_title}.html"
+        html_path = art_dir / f"{file_base}.html"
         html_path.write_text(full_html, encoding="utf-8")
 
     # 生成并保存原始 HTML (保持外部资源链接不变)
@@ -1617,36 +1718,9 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     if save_raw_html or save_data_json:
         raw_localized = re.sub(r'data-src="([^"]*)"', r'src="\1"', content_html)
     if save_raw_html:
-        raw_full_html = _wrap_article_html(safe_title, raw_localized)
-        raw_html_path = art_dir / f"{safe_title}_raw.html"
+        raw_full_html = _wrap_article_html(page_title or safe_title, raw_localized, meta=doc_meta)
+        raw_html_path = art_dir / f"{file_base}_raw.html"
         raw_html_path.write_text(raw_full_html, encoding="utf-8")
-
-    # 提取公众号 source 名字
-    source = ""
-    nickname_match = re.search(r'\bnickname\s*=\s*["\']([^"\']+)["\']', raw_html)
-    if nickname_match:
-        source = unescape(nickname_match.group(1)).strip()
-    if not source:
-        nickname_match = re.search(r'class="profile_nickname"[^>]*>([^<]+)<', raw_html)
-        if nickname_match:
-            source = unescape(nickname_match.group(1)).strip()
-    if not source:
-        nickname_match = re.search(r'id="js_name"[^>]*>([^<]+)<', raw_html)
-        if nickname_match:
-            source = unescape(nickname_match.group(1)).strip()
-
-    if not source or out_dir.name != "url_download":
-        source = out_dir.name
-
-    # 提取作者名字
-    author = ""
-    author_match = re.search(r'\bauthor\s*=\s*["\']([^"\']+)["\']', raw_html)
-    if author_match:
-        author = unescape(author_match.group(1)).strip()
-    if not author:
-        author_match = re.search(r'class="rich_media_meta rich_media_meta_text"[^>]*>([^<]+)<', raw_html)
-        if author_match:
-            author = unescape(author_match.group(1)).strip()
 
     data_json_path = None
     if save_data_json:
@@ -1666,22 +1740,23 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     text_file_path = None
     if save_text:
         clean_text = clean_html_to_text(filtered_html)
+        header_lines = [f"标题：{page_title or safe_title}"]
+        if source:
+            header_lines.append(f"公众号：{source}")
+        if author and author != source:
+            header_lines.append(f"作者：{author}")
+        pub_str = _format_publish_time(publish_time, "%Y-%m-%d %H:%M")
+        if pub_str:
+            header_lines.append(f"发布时间：{pub_str}")
         text_file_path = art_dir / "content.txt"
-        text_file_path.write_text(clean_text, encoding="utf-8")
+        text_file_path.write_text("\n".join(header_lines) + "\n\n" + clean_text, encoding="utf-8")
 
     # 1. 保存 Markdown (.md) 文件
     md_file_path = None
     if save_markdown:
         try:
-            md_meta = {
-                "title": page_title or safe_title,
-                "author": author,
-                "source": source,
-                "cover_url": cover_url,
-                "publish_time": publish_time,
-            }
-            md_text = html_to_markdown(filtered_html, meta=md_meta, media_map=url_map)
-            md_file_path = art_dir / f"{safe_title}.md"
+            md_text = html_to_markdown(filtered_html, meta=doc_meta, media_map=url_map)
+            md_file_path = art_dir / f"{file_base}.md"
             md_file_path.write_text(md_text, encoding="utf-8")
         except Exception:
             pass
@@ -1691,13 +1766,13 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
     if save_pdf:
         tmp_pdf_html = None
         try:
-            target_pdf = art_dir / f"{safe_title}.pdf"
+            target_pdf = art_dir / f"{file_base}.pdf"
             source_html = html_path
             if source_html is None:
-                tmp_pdf_html = art_dir / f".{safe_title}.pdf_tmp.html"
+                tmp_pdf_html = art_dir / f".{file_base}.pdf_tmp.html"
                 tmp_pdf_html.write_text(full_html, encoding="utf-8")
                 source_html = tmp_pdf_html
-            if export_html_to_pdf(source_html, target_pdf, title=safe_title):
+            if export_html_to_pdf(source_html, target_pdf, title=page_title or safe_title):
                 pdf_file_path = target_pdf
         except Exception:
             pass
@@ -1721,6 +1796,7 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         "url": url,
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "publish_time": publish_time,
+        "publish_time_str": _format_publish_time(publish_time, "%Y-%m-%d %H:%M"),
         "cover_url": cover_url,
         "round_head_img": extract_account_avatar(raw_html),
         "avatar_account_id": extract_avatar_account_id(raw_html),
@@ -1732,16 +1808,16 @@ def download_single_article(url: str, out_dir: Path, title_hint: str = "", _redi
         "videos_count": len(video_iframes),
         "leftover_urls": len(find_mmbiz_urls(localized)),
         "has_html": has_html,
-        "html_file": f"{safe_title}.html" if has_html else "",
+        "html_file": f"{file_base}.html" if has_html else "",
         "has_raw_html": has_raw_html,
-        "raw_html_file": f"{safe_title}_raw.html" if has_raw_html else "",
+        "raw_html_file": f"{file_base}_raw.html" if has_raw_html else "",
         "has_data_json": has_data_json,
         "has_clean_text": has_text,
         "clean_text_file": "content.txt" if has_text else "",
         "has_markdown": has_md,
-        "markdown_file": f"{safe_title}.md" if has_md else "",
+        "markdown_file": f"{file_base}.md" if has_md else "",
         "has_pdf": has_pdf,
-        "pdf_file": f"{safe_title}.pdf" if has_pdf else "",
+        "pdf_file": f"{file_base}.pdf" if has_pdf else "",
     }
     (art_dir / "metadata.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2),

@@ -211,6 +211,20 @@ class AccountPool:
             # 按 (失败次数, 最久未用) 排序调度
             active.sort(key=lambda a: (a.get("failures", 0), a.get("last_used", 0)))
             selected = active[0]
+            if (
+                selected.get("refreshToken")
+                and not selected.get("refreshTokenExpired")
+                and needs_proactive_refresh(selected, max_age_seconds=PROACTIVE_REFRESH_INTERVAL)
+                and not get_rate_limit_status()[0]
+            ):
+                waterwall_blocked = False
+                try:
+                    from backend.waterwall import is_waterwall_active
+                    waterwall_blocked = bool(is_waterwall_active())
+                except Exception:
+                    pass
+                if not waterwall_blocked:
+                    self._refresh_account_locked(selected)
             selected["last_used"] = now
             changed = True
 

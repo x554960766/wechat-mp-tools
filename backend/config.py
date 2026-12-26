@@ -17,7 +17,7 @@ from pathlib import Path
 from backend.runtime import app_dir
 
 # ── 版本号 ────────────────────────────────────────────────
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 
 # ── 路径配置 ──────────────────────────────────────────────
 SCRIPT_DIR = app_dir()
@@ -70,6 +70,7 @@ DEFAULT_SETTINGS = {
     "save_text": False,
     "save_raw_html": False,
     "save_data_json": True,
+    "mp_filename_include_time": False,
     "device_id": "公众号_caiji100",
     "rss_start_hour": 0,
     "rss_start_minute": 0,

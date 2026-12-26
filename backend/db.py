@@ -440,28 +440,33 @@ def migrate_article_cache_json() -> int:
 
 
 def is_article_downloaded(account_name: str, link: str, title: str) -> Tuple[bool, Optional[str]]:
-    """查询指定文章是否已在数据库/本地下载成功"""
-    if not link and not (title and account_name):
+    """查询指定文章是否已在数据库/本地下载成功。
+
+    有链接时仅按归一化链接判重，避免同一天同标题的不同推文被误判为已下载；
+    仅在链接缺失时才回落到 (title, account) 判重。
+    """
+    from backend.config import normalize_wechat_url
+
+    norm_link = normalize_wechat_url(link) if link else ""
+    if not norm_link and not (title and account_name):
         return False, None
 
     try:
         conn, driver = get_connection()
         cur = conn.cursor()
         placeholder = "%s" if driver == "mysql" else "?"
-        conditions = []
-        params = []
-        if link:
-            conditions.append(f"link = {placeholder}")
-            params.append(link)
-        if title and account_name:
-            conditions.append(f"(title = {placeholder} AND account = {placeholder})")
-            params.extend([title, account_name])
-
-        where_clause = " OR ".join(conditions)
-        cur.execute(
-            f"SELECT path FROM download_history WHERE ({where_clause}) AND success = 1 ORDER BY id DESC LIMIT 1",
-            params
-        )
+        if norm_link:
+            link_candidates = [link] if link == norm_link else [link, norm_link]
+            cond = " OR ".join(f"link = {placeholder}" for _ in link_candidates)
+            cur.execute(
+                f"SELECT path FROM download_history WHERE ({cond}) AND success = 1 ORDER BY id DESC LIMIT 1",
+                link_candidates,
+            )
+        else:
+            cur.execute(
+                f"SELECT path FROM download_history WHERE title = {placeholder} AND account = {placeholder} AND success = 1 ORDER BY id DESC LIMIT 1",
+                [title, account_name],
+            )
         row = cur.fetchone()
         conn.close()
         if row:
@@ -476,14 +481,13 @@ def is_article_downloaded(account_name: str, link: str, title: str) -> Tuple[boo
     for h in history:
         if not isinstance(h, dict):
             continue
-        h_link = h.get("link", "")
+        h_link = normalize_wechat_url(h.get("link", "")) if h.get("link") else ""
         h_title = h.get("title", "")
         h_path = h.get("path")
-        is_match = False
-        if link and h_link and h_link == link:
-            is_match = True
-        elif title and account_name and h_title == title and h.get("account") == account_name:
-            is_match = True
+        if norm_link:
+            is_match = bool(h_link and h_link == norm_link)
+        else:
+            is_match = bool(title and account_name and h_title == title and h.get("account") == account_name)
 
         if is_match and h.get("success") and h_path and Path(h_path).exists():
             return True, h_path

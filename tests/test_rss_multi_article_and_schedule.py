@@ -272,7 +272,7 @@ class TestRssSchedulerMultiArticle:
         fetch_mock = MagicMock(return_value=(page_items, 3, 0))
         dl_calls = []
 
-        def fake_download(url, out_dir, title_hint="", _redirect_depth=0, review_id=""):
+        def fake_download(url, out_dir, title_hint="", _redirect_depth=0, review_id="", publish_time_hint=0):
             dl_calls.append((url, title_hint, review_id))
             art_dir = Path(out_dir) / f"art_{len(dl_calls)}"
             art_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +326,7 @@ class TestRssSchedulerMultiArticle:
         fetch_mock = MagicMock(side_effect=[(page0, 13, 1), (page1, 11, 0)])
         dl_links = []
 
-        def fake_download(url, out_dir, title_hint="", _redirect_depth=0, review_id=""):
+        def fake_download(url, out_dir, title_hint="", _redirect_depth=0, review_id="", publish_time_hint=0):
             dl_links.append(url)
             return {"success": True, "title": title_hint, "path": str(out_dir), "publish_time": 1797580000}
 

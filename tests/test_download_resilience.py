@@ -65,7 +65,7 @@ class DownloadResilienceTests(unittest.TestCase):
 
         self.assertEqual(resolved_fail, long_url)
         self.assertNotIn(f"{long_url}::", downloader._canonical_url_cache)
-        mock_pool.refresh_account.assert_not_called()
+        mock_pool.report.assert_not_called()
 
         # 2) Next call hits 401 -> refreshes account -> succeeds with short URL and caches it
         resp_401 = MagicMock(status_code=401)
@@ -83,7 +83,7 @@ class DownloadResilienceTests(unittest.TestCase):
              patch("backend.account_pool.account_pool") as mock_pool:
             resolved_ok = downloader.resolve_canonical_short_url(long_url)
 
-        mock_pool.refresh_account.assert_called_once_with("acc1")
+        mock_pool.report.assert_called_once_with("acc1", status_code=401, expected_access_token="expired_tok")
         self.assertEqual(resolved_ok, "https://mp.weixin.qq.com/s/fhXpymab9lsM6K_4LcyLAQ")
         self.assertIn(f"{long_url}::", downloader._canonical_url_cache)
 

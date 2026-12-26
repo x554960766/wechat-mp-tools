@@ -4,6 +4,7 @@
 
 import os
 import re
+import json
 import time
 import random
 import yaml
@@ -299,19 +300,36 @@ class XhsClient:
         raise RuntimeError(f"请求 {url} 失败且未捕获到具体异常")
 
     def resolve_short_link(self, url: str) -> str:
+        from urllib.parse import parse_qs, unquote
         if not url.startswith("http"):
             url = "http://" + url
         headers = self.get_headers()
         proxies = get_proxies_dict()
         proxy_url = proxies.get("http") if proxies else None
         try:
+            # 先禁止跟随重定向，避免 Cookie 失效时 302 -> /login?redirectPath=... 丢掉真实笔记链接
             resp = curl_requests.get(
                 url, headers=headers, impersonate="chrome124",
-                proxy=proxy_url, timeout=15, allow_redirects=True
+                proxy=proxy_url, timeout=15, allow_redirects=False
             )
+            loc = resp.headers.get("location") or ""
+            if loc:
+                if loc.startswith("/"):
+                    loc = f"https://www.xiaohongshu.com{loc}"
+                final_url = loc
+            else:
+                resp = curl_requests.get(
+                    url, headers=headers, impersonate="chrome124",
+                    proxy=proxy_url, timeout=15, allow_redirects=True
+                )
+                final_url = str(resp.url)
+            if "/login" in final_url and "redirectPath=" in final_url:
+                rp = parse_qs(urlparse(final_url).query).get("redirectPath", [""])[0]
+                if rp:
+                    final_url = unquote(rp)
             if proxy_url:
                 report_proxy_status(proxy_url, success=True)
-            return str(resp.url)
+            return final_url
         except Exception as e:
             if proxy_url:
                 report_proxy_status(proxy_url, success=False)
@@ -574,14 +592,20 @@ class XhsClient:
 
             def stream_sort_key(s):
                 if not isinstance(s, dict):
-                    return (-1, 0, 0, 0)
+                    return (-1, -1, 0, 0, 0)
                 v_codec = str(s.get("videoCodec", "")).lower()
                 s_desc = str(s.get("streamDesc", "")).lower()
                 clean = 0 if is_watermarked_stream(s) else 1
+                # 注意：不能用 s["volume"] == 0 判静音（实测正常有声流也会标 volume: 0）
+                has_audio = 1 if (
+                    s.get("audioCodec")
+                    or float(s.get("audioBitrate") or 0) > 0
+                    or int(s.get("audioChannels") or 0) > 0
+                ) else 0
                 res = float(s.get("height") or 0) * float(s.get("width") or 0) or float(s.get("height") or 0)
                 size = float(s.get("size") or s.get("videoBitrate") or 0)
                 is_h264 = 1 if (v_codec in ("ef4", "h264", "avc", "avc1") or "264" in s_desc) else 0
-                return (clean, res, size, is_h264)
+                return (clean, has_audio, res, size, is_h264)
 
             valid_streams = [s for s in all_streams if isinstance(s, dict)]
             if valid_streams:
@@ -770,9 +794,59 @@ class XhsClient:
             print(f"浏览器兜底获取笔记详情失败: {e}")
         return None
 
+    def get_note_detail_via_mobile_ssr(self, url: str, note_id: str = "", xsec_token: str = "") -> dict | None:
+        """无 Cookie / 登录过期兜底：模拟移动端 Safari 访问 discovery/item 分享页解析 __INITIAL_STATE__。"""
+        import json as _json
+        target = url
+        if note_id and "/discovery/item/" not in (target or ""):
+            target = f"https://www.xiaohongshu.com/discovery/item/{note_id}"
+            if xsec_token:
+                target += f"?app_platform=ios&xsec_source=app_share&xsec_token={xsec_token}"
+        elif note_id and "app_platform=" not in (target or ""):
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}app_platform=ios&xsec_source=app_share"
+        headers = {
+            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "accept-language": "zh-CN,zh-Hans;q=0.9",
+        }
+        proxies = get_proxies_dict()
+        proxy_url = proxies.get("http") if proxies else None
+        try:
+            resp = curl_requests.get(
+                target, headers=headers, impersonate="safari17_2_ios",
+                proxy=proxy_url, timeout=15, allow_redirects=True,
+            )
+            if resp.status_code != 200 or "__INITIAL_STATE__" not in resp.text:
+                return None
+            tree = etree.HTML(resp.text, etree.HTMLParser())
+            if tree is None:
+                return None
+            state_text = next(
+                (s.strip() for s in reversed(tree.xpath("//script/text()")) if s.strip().startswith("window.__INITIAL_STATE__")),
+                "",
+            )
+            if not state_text or "=" not in state_text:
+                return None
+            cleaned = state_text[state_text.find("=") + 1:].strip().rstrip(";").strip()
+            cleaned = re.sub(r"\bundefined\b", "null", cleaned)
+            cleaned = re.sub(r"new\s+Map\(\s*(?:\[[^\]]*\])?\s*\)", "{}", cleaned)
+            cleaned = re.sub(r"new\s+Set\(\s*(?:\[[^\]]*\])?\s*\)", "[]", cleaned)
+            cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
+            state = _json.loads(cleaned, strict=False)
+            note = (state.get("noteData") or {}).get("data", {}).get("noteData")
+            if not note:
+                ndm = (state.get("note") or {}).get("noteDetailMap") or {}
+                if ndm and isinstance(ndm, dict):
+                    note = list(ndm.values())[-1].get("note")
+            if note:
+                return self._parse_note_detail(note, note_id=note_id, url=target)
+        except Exception as e:
+            print(f"移动端 SSR 兜底获取笔记详情失败: {e}")
+        return None
+
     def get_note_detail(self, url: str) -> dict:
         note_id = self.extract_note_id(url)
-        token_match = re.search(r"xsec_token=([a-zA-Z0-9_\-]+)", url)
+        token_match = re.search(r"xsec_token=([^&]+)", url)
         xsec_token = token_match.group(1) if token_match else ""
 
         # 1. 优先尝试 xhscrawl 推荐的 edith feed 官方签名接口
@@ -797,7 +871,12 @@ class XhsClient:
         except Exception as e:
             last_ssr_err = e
 
-        # 3. 终极防风控兜底：Playwright + Stealth 自动化渲染
+        # 3. 备选：移动端分享页 SSR（Cookie 失效时仍可免登录提取无水印源）
+        mobile_detail = self.get_note_detail_via_mobile_ssr(url, note_id=note_id, xsec_token=xsec_token)
+        if mobile_detail:
+            return mobile_detail
+
+        # 4. 终极防风控兜底：Playwright + Stealth 自动化渲染
         browser_detail = self.get_note_detail_via_browser(url)
         if browser_detail:
             return browser_detail
@@ -1493,6 +1572,23 @@ def check_xhs_login(cookie: str) -> dict:
     except Exception as e:
         return {"logged_in": None, "guest": None, "user_id": "", "error": str(e)}
 
+def _probe_video_audio(path: Path) -> bool | None:
+    """使用 ffprobe 检测视频是否包含音轨；未安装 ffprobe 或探测失败返回 None。"""
+    import subprocess
+    if not shutil.which("ffprobe") or not path.exists():
+        return None
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        if res.returncode != 0:
+            return None
+        return "audio" in (res.stdout or "").lower()
+    except Exception:
+        return None
+
+
 # ── 线程下载工作逻辑 ───────────────────────────────────────
 def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
     client = XhsClient()
@@ -1565,23 +1661,47 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
             if img_ext == "jpeg":
                 img_ext = "jpg"
 
+            video_has_audio = None
             if detail["type"] == "视频" or detail.get("video") or detail.get("video_candidates"):
                 candidates = detail.get("video_candidates") or ([detail["video"]] if detail.get("video") else [])
                 if candidates:
                     save_file = media_path
+                    silent_fallback = save_file.with_name(save_file.stem + ".silent.tmp" + save_file.suffix)
+                    silent_size = 0
                     last_download_err = None
                     video_ok = False
-                    for v_url in candidates:
-                        try:
-                            size = client.download_file(v_url, save_file)
-                            if size > 0:
+                    try:
+                        for v_url in candidates:
+                            try:
+                                size = client.download_file(v_url, save_file)
+                                if size <= 0:
+                                    continue
+                                has_audio = _probe_video_audio(save_file)
+                                if has_audio is False:
+                                    if silent_size == 0:
+                                        if silent_fallback.exists():
+                                            silent_fallback.unlink()
+                                        save_file.rename(silent_fallback)
+                                        silent_size = size
+                                    else:
+                                        save_file.unlink(missing_ok=True)
+                                    continue
                                 total_size += size
                                 video_file_name = save_file.name
+                                video_has_audio = has_audio
                                 video_ok = True
                                 break
-                        except Exception as e:
-                            last_download_err = e
-                            continue
+                            except Exception as e:
+                                last_download_err = e
+                                continue
+                        if not video_ok and silent_size > 0 and silent_fallback.exists():
+                            silent_fallback.rename(save_file)
+                            total_size += silent_size
+                            video_file_name = save_file.name
+                            video_has_audio = False
+                            video_ok = True
+                    finally:
+                        silent_fallback.unlink(missing_ok=True)
                     if not video_ok:
                         success = False
                         error_msg = f"视频下载失败: {last_download_err or '所有备选视频源均无法下载'}"
@@ -1637,6 +1757,7 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
                             "success": True,
                             "path": str(media_path),
                             "watermarked": bool(detail.get("video_watermarked")),
+                            "has_audio": video_has_audio,
                         })
                     else:
                         task["failed"] += 1
@@ -1657,6 +1778,7 @@ def _do_xhs_download_thread(task_id: str, urls: list, account_name: str):
                 "success": success,
                 "error": error_msg,
                 "watermarked": bool(detail.get("video_watermarked")),
+                "has_audio": video_has_audio,
             })
             save_json(XHS_HISTORY_FILE, history)
             

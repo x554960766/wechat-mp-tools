@@ -81,6 +81,10 @@ const SettingsPage = {
                                     <input type="checkbox" id="setting-save-raw-html" style="width: 18px; height: 18px; accent-color: var(--primary);" />
                                     <span>原始 HTML (_raw.html)</span>
                                 </label>
+                                <label class="form-checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; grid-column: 1 / -1;">
+                                    <input type="checkbox" id="setting-mp-filename-include-time" style="width: 18px; height: 18px; accent-color: var(--primary);" />
+                                    <span>文件名与目录带上发布时间 (标题_YYYY-MM-DD_HHMM)</span>
+                                </label>
                             </div>
                             <div class="form-hint">以上输出类型均可按需勾选配置；默认开启：离线 HTML、文章图片、Markdown、结构化数据 (data.json)，其余按需开启（metadata.json 始终保留用于历史索引与 RSS）。</div>
                         </div>
@@ -379,6 +383,7 @@ const SettingsPage = {
         const saveTextCheck = document.getElementById('setting-save-text');
         const saveRawHtmlCheck = document.getElementById('setting-save-raw-html');
         const saveDataJsonCheck = document.getElementById('setting-save-data-json');
+        const mpFilenameTimeCheck = document.getElementById('setting-mp-filename-include-time');
         const delayRange = document.getElementById('setting-delay-range');
         const delayInput = document.getElementById('setting-delay');
         const pageSizeInput = document.getElementById('setting-page-size');
@@ -420,6 +425,7 @@ const SettingsPage = {
         if (saveTextCheck) saveTextCheck.checked = data.save_text === true;
         if (saveRawHtmlCheck) saveRawHtmlCheck.checked = data.save_raw_html === true;
         if (saveDataJsonCheck) saveDataJsonCheck.checked = data.save_data_json !== false;
+        if (mpFilenameTimeCheck) mpFilenameTimeCheck.checked = data.mp_filename_include_time === true;
         if (delayInput) delayInput.value = data.request_delay || 0.8;
         if (delayRange) delayRange.value = data.request_delay || 0.8;
         if (pageSizeInput) pageSizeInput.value = data.page_size || 10;
@@ -689,6 +695,7 @@ const SettingsPage = {
             save_text: saveTextCheck ? saveTextCheck.checked : false,
             save_raw_html: saveRawHtmlCheck ? saveRawHtmlCheck.checked : false,
             save_data_json: saveDataJsonCheck ? saveDataJsonCheck.checked : true,
+            mp_filename_include_time: document.getElementById('setting-mp-filename-include-time')?.checked === true,
             request_delay: request_delay,
             page_size: parseInt(pageSizeInput.value) || 10,
             max_articles: parseInt(maxArticlesInput.value) || 50,
@@ -751,6 +758,7 @@ const SettingsPage = {
                 save_text: false,
                 save_raw_html: false,
                 save_data_json: true,
+                mp_filename_include_time: false,
                 device_id: '公众号_caiji100',
                 rss_start_hour: 0,
                 rss_start_minute: 0,

@@ -712,7 +712,7 @@ class RssScheduler:
 
     def _fetch_for_account(self, sub: dict):
         """为单个订阅抓取最新文章并执行离线下载（由线程池调度）"""
-        from backend.articles import _fetch_articles_page
+        from backend.articles import _fetch_articles_page, merge_articles_into_list_cache
         from backend.downloader import download_single_article
         from backend.request_profile import sleep_throttled
         from backend.config import load_json, save_json, DOWNLOAD_HISTORY_FILE, OUTPUT_DIR, get_settings
@@ -724,6 +724,8 @@ class RssScheduler:
         last_error = None
         list_fetch_failed = False
         new_count = 0
+        dl_failed_count = 0
+        last_dl_error = ""
         total_articles = sub.get("total_articles", 0)
         upload_result = None
 
@@ -734,12 +736,11 @@ class RssScheduler:
             existing = self.get_articles(nickname)
             existing_links = {normalize_wechat_url(a.get("link")) for a in existing if a.get("link")}
 
-            # 加载历史记录，用于归一化链接去重；旧长链接历史仍保留 (账号, 标题) 兜底去重，
-            # 新版标准短链接以归一化链接为准，避免同一天同标题的不同文章被误判为重复
+            # 加载历史记录，仅按归一化链接去重；仅当链接缺失时才回落到 (账号, 标题) 去重，
+            # 避免同一天或历史上出现过同标题推文（含旧长链接）时误跳过新文章
             history = load_json(DOWNLOAD_HISTORY_FILE, [])
             history_links = set()
-            history_titles = set()
-            history_legacy_titles = set()
+            history_no_link_titles = set()
             for item in history:
                 if not isinstance(item, dict) or not item.get("success"):
                     continue
@@ -748,12 +749,11 @@ class RssScheduler:
                 h_title = item.get("title")
                 if h_link:
                     history_links.add(h_link)
-                if h_acc and h_title:
-                    history_titles.add((h_acc, h_title))
-                    if not self._is_short_wechat_url(h_link):
-                        history_legacy_titles.add((h_acc, h_title))
+                elif h_acc and h_title:
+                    history_no_link_titles.add((h_acc, h_title))
 
             new_articles = []
+            observed_articles = []
             begin = 0
             count = 10
             max_pages = 5 # 限制最大翻页数，防死循环
@@ -767,43 +767,59 @@ class RssScheduler:
                         account_name=nickname,
                         allow_cover_fallback=False,
                         wait_on_rate_limit=True,
+                        bypass_cache=True,
                     )
                     page_articles, _total, can_continue = res[0], res[1], res[2]
                     if not page_articles:
+                        logger.info("RSS 列表 [%s] page=%d 空页停止 (can_continue=%s)", nickname, page_idx, can_continue)
                         break
 
+                    observed_articles.extend(page_articles)
                     dup_count = 0
+                    new_on_page = 0
                     last_is_dup = False
                     for art in page_articles:
                         link = art.get("link", "")
                         title = art.get("title", "")
                         norm_link = normalize_wechat_url(link)
 
-                        if norm_link and (norm_link in existing_links or norm_link in history_links):
-                            is_duplicate = True
-                        elif not self._is_short_wechat_url(norm_link):
-                            is_duplicate = bool(title and (nickname, title) in history_titles)
+                        if norm_link:
+                            is_duplicate = norm_link in existing_links or norm_link in history_links
                         else:
-                            is_duplicate = bool(title and (nickname, title) in history_legacy_titles)
+                            is_duplicate = bool(title and (nickname, title) in history_no_link_titles)
 
                         last_is_dup = is_duplicate
                         if is_duplicate:
                             dup_count += 1
                         else:
                             new_articles.append(art)
+                            new_on_page += 1
                             if norm_link:
                                 existing_links.add(norm_link)
-                            if title and not self._is_short_wechat_url(norm_link):
-                                history_titles.add((nickname, title))
+                            elif title:
+                                history_no_link_titles.add((nickname, title))
 
-                    # 仅当上游无更多、或本页末尾已是已抓文章、或本页已有 >=2 篇已抓文章时停止翻页；
-                    # 不因 len(page_articles) < count 而提前结束（WeRead 推送按次计页且单日多篇很常见）
-                    if not can_continue or (dup_count > 0 and (last_is_dup or dup_count >= 2)):
+                    logger.info(
+                        "RSS 列表 [%s] page=%d begin=%d got=%d new=%d dup=%d can_continue=%s last_is_dup=%s",
+                        nickname, page_idx, begin, len(page_articles), new_on_page, dup_count, can_continue, last_is_dup,
+                    )
+
+                    # 仅当上游无更多、或本页末尾已是已抓文章时停止翻页；
+                    # 不因 len(page_articles) < count 或中间混入单条旧/置顶文章而提前结束
+                    if not can_continue or (dup_count > 0 and last_is_dup):
                         break
 
                     begin += count
                     # 翻页间稍作延时，避免被微信风控
                     time.sleep(random.uniform(2.0, 4.5))
+
+                if observed_articles:
+                    try:
+                        merged_cnt = merge_articles_into_list_cache(fakeid, nickname, observed_articles)
+                        if merged_cnt > 0:
+                            logger.info("RSS 同步列表缓存 [%s]: 新增 %d 条", nickname, merged_cnt)
+                    except Exception as sync_e:
+                        logger.debug("RSS 同步列表缓存失败 [%s]: %s", nickname, sync_e)
 
                 if new_articles:
                     # 准备下载目录
@@ -833,7 +849,10 @@ class RssScheduler:
 
                         for attempt in range(1, max_retries + 1):
                             try:
-                                result = download_single_article(link, out_dir, title, review_id=review_id)
+                                result = download_single_article(
+                                    link, out_dir, title, review_id=review_id,
+                                    publish_time_hint=art.get("update_time") or 0,
+                                )
                                 if result.get("success"):
                                     success = True
                                     downloaded_path = result.get("path")
@@ -849,11 +868,11 @@ class RssScheduler:
                             if isinstance(item, dict):
                                 item_link = normalize_wechat_url(item.get("link", ""))
                                 same_link = bool(norm_link and item_link == norm_link)
-                                same_legacy_title = (
-                                    not self._is_short_wechat_url(norm_link)
-                                    or not self._is_short_wechat_url(item_link)
-                                ) and bool(title and item.get("account") == nickname and item.get("title") == title)
-                                if same_link or same_legacy_title:
+                                same_no_link_title = (
+                                    (not norm_link or not item_link)
+                                    and bool(title and item.get("account") == nickname and item.get("title") == title)
+                                )
+                                if same_link or same_no_link_title:
                                     existing_history_item = item
                                     break
 
@@ -898,8 +917,8 @@ class RssScheduler:
                             history.append(existing_history_item)
                             if norm_link:
                                 history_links.add(norm_link)
-                            if title and not self._is_short_wechat_url(norm_link):
-                                history_titles.add((nickname, title))
+                            elif title:
+                                history_no_link_titles.add((nickname, title))
 
                         # 仅在下载成功，或该失败是永久性失败（如作者已删除/内容被屏蔽）时，才加入到订阅缓存列表中（防止重复重试）
                         if success or is_permanent:
@@ -914,6 +933,9 @@ class RssScheduler:
                             }
                             existing.insert(0, rss_item)
                             new_count += 1
+                        else:
+                            dl_failed_count += 1
+                            last_dl_error = error_msg or "下载失败"
 
                         # 避免抓取频率过快，加入长尾随机抖动延迟
                         if i < len(new_articles) - 1:
@@ -938,16 +960,16 @@ class RssScheduler:
                 # 重新读取磁盘版本，合并其他线程的并发修改
                 disk_history = load_json(DOWNLOAD_HISTORY_FILE, [])
                 disk_by_link = {
-                    it["link"]: it for it in disk_history
+                    (normalize_wechat_url(it["link"]) or it["link"]): it for it in disk_history
                     if isinstance(it, dict) and it.get("link")
                 }
                 # 将本线程下载阶段的修改合并到磁盘版本中
                 for item in history:
                     if not isinstance(item, dict) or not item.get("link"):
                         continue
-                    link = item["link"]
-                    if link in disk_by_link:
-                        disk_item = disk_by_link[link]
+                    link_key = normalize_wechat_url(item["link"]) or item["link"]
+                    if link_key in disk_by_link:
+                        disk_item = disk_by_link[link_key]
                         # 取本线程的下载字段，保留磁盘上的上传状态（可能被其他线程更新）
                         for key, value in item.items():
                             if key not in _upload_fields:
@@ -977,9 +999,11 @@ class RssScheduler:
                     now = time.time()
                     s["last_fetch_time"] = now
                     s["last_fetch_count"] = new_count
+                    if dl_failed_count > 0 and not last_error:
+                        last_error = f"{dl_failed_count} 篇新文章下载失败（将短时重试）: {last_dl_error}"
                     s["last_error"] = last_error
                     s["total_articles"] = total_articles
-                    if list_fetch_failed:
+                    if list_fetch_failed or dl_failed_count > 0:
                         eff_interval = self.get_effective_interval_info(s).get("interval_minutes", 60)
                         retry_min = min(eff_interval, 10)
                         retry_low = max(3, retry_min // 2)
@@ -1001,8 +1025,8 @@ class RssScheduler:
                     break
             self._save_subscriptions(subs)
 
-        if new_count > 0:
-            logger.info("RSS 抓取并下载 [%s]: 新增 %d 篇文章", nickname, new_count)
+        if new_count > 0 or dl_failed_count > 0:
+            logger.info("RSS 抓取并下载 [%s]: 新增 %d 篇，暂失败 %d 篇", nickname, new_count, dl_failed_count)
 
     # ── 调度循环 ──────────────────────────────────────────
 
