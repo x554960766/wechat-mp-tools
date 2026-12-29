@@ -69,9 +69,10 @@ def clean_filename(filename: str) -> str:
     空输入返回空串（不再返回 "untitled"）：调用方普遍写 `clean_filename(x) or 兜底`，
     若这里返回 "untitled" 会把兜底吃掉，导致标题为空时文件名变成 untitled。
     """
-    filename = re.sub(r'[\\/:*?"<>|\n\r\t]', "", filename or "")
-    filename = filename.strip().replace(" ", "_")
-    return filename[:80]
+    from backend.media_output import finalize_filename_component
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "", str(filename or ""))
+    cleaned = cleaned.strip().replace(" ", "_")
+    return finalize_filename_component(cleaned, max_chars=80, max_bytes=180, fallback="")
 
 
 class XhsLoginRequired(Exception):

@@ -182,6 +182,20 @@ def check_cert_trusted(force: bool = False):
                 if out_find.returncode != 0:
                     return False
 
+                # 0.5 若本地 CA 文件存在，使用 macOS 原生 verify-cert 校验真实 SSL 信任链
+                # 可精准识别「已在钥匙串但未信任」及「显式设为永不信任 (Deny)」场景
+                if CA_CERT_PATH.is_file():
+                    try:
+                        out_verify = subprocess.run(
+                            ["security", "verify-cert", "-c", str(CA_CERT_PATH), "-p", "ssl"],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        return out_verify.returncode == 0
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
                 def has_valid_trust_count(output_text):
                     lines = output_text.splitlines()
                     for i, line in enumerate(lines):
@@ -2843,6 +2857,10 @@ def get_worker_python() -> str:
 
 # ── Proxy Service Manager (代理服务单例管理器) ─────────────────────
 
+def normalize_proxy_mode(mode) -> str:
+    return "manual" if str(mode or "").strip().lower() == "manual" else "system"
+
+
 class ProxyManager:
     _instance = None
     
@@ -2861,6 +2879,8 @@ class ProxyManager:
         self.last_cache_cleanup = None
         self.last_liteapp_config = None
         self.upstream_proxy = None
+        self.proxy_mode = "system"
+        self._system_proxy_enabled = False
         self._cache_watch_stop = threading.Event()
         self._cache_watch_thread = None
 
@@ -2920,10 +2940,15 @@ class ProxyManager:
         except Exception:
             pass
 
-    def start(self):
+    def start(self, proxy_mode: str | None = None):
         if self.running and self._is_port_listening(self.port):
             return True
 
+        from backend.config import get_settings
+        resolved_mode = normalize_proxy_mode(
+            proxy_mode if proxy_mode is not None else get_settings().get("channels_proxy_mode", "system")
+        )
+        self.proxy_mode = resolved_mode
         self.last_error = None
         cleanup_mitmproxy_logging_handlers()
 
@@ -3086,12 +3111,16 @@ class ProxyManager:
                 except Exception:
                     pass
                 if self._running:
-                    print("[ProxyWorker] 代理进程退出，正在自动还原系统代理...", flush=True)
                     self._running = False
-                    try:
-                        set_system_proxy(False, port=self.port)
-                    except Exception:
-                        pass
+                    if self._system_proxy_enabled:
+                        print("[ProxyWorker] 代理进程退出，正在自动还原系统代理...", flush=True)
+                        try:
+                            set_system_proxy(False, port=self.port)
+                        except Exception:
+                            pass
+                        self._system_proxy_enabled = False
+                    else:
+                        print("[ProxyWorker] 代理进程退出（微信内置代理模式，未改动系统代理）。", flush=True)
 
             self._monitor_thread = threading.Thread(target=_monitor_worker, daemon=True)
             self._monitor_thread.start()
@@ -3099,13 +3128,19 @@ class ProxyManager:
             # 5. 设置 NO_PROXY=* 使 Python 后端代码绕过系统代理（仅浏览器需走 MITM）
             _set_no_proxy()
 
-            # 6. 开启系统代理（浏览器/微信客户端会走此代理）
-            set_system_proxy(True, port=self.port)
+            # 6. 按模式决定是否修改系统代理
+            if self.proxy_mode == "system":
+                self._system_proxy_enabled = True
+                set_system_proxy(True, port=self.port)
+                print(f"Channels MITM proxy started on 127.0.0.1:{self.port} and system proxy enabled.")
+            else:
+                self._system_proxy_enabled = False
+                print(f"Channels MITM proxy started on 127.0.0.1:{self.port} (manual/WeChat built-in proxy mode; system proxy untouched).")
+
             if not getattr(self, "_atexit_registered", False):
                 import atexit
                 atexit.register(self.stop)
                 self._atexit_registered = True
-            print(f"Channels MITM proxy started on 127.0.0.1:{self.port} and system proxy enabled.")
             return True
         except Exception as ex:
             self._running = False
@@ -3116,11 +3151,14 @@ class ProxyManager:
 
     def stop(self):
         self._cache_watch_stop.set()
-        # 1. 首先无论如何优先还原系统代理，保障用户系统网络通畅
-        try:
-            set_system_proxy(False, port=self.port)
-        except Exception as e:
-            print(f"Error restoring system proxy: {e}")
+        # 1. 若曾启用系统代理，优先还原系统代理，保障用户系统网络通畅
+        if self._system_proxy_enabled:
+            try:
+                set_system_proxy(False, port=self.port)
+            except Exception as e:
+                print(f"Error restoring system proxy: {e}")
+            finally:
+                self._system_proxy_enabled = False
 
         self._running = False
 

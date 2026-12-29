@@ -73,7 +73,11 @@ const ChannelsLoginPage = {
                     <h3 class="card-title" style="margin: 0; color: var(--primary); display: flex; align-items: center; gap: 8px;">
                         🔒 微信极速同步助手 <span class="badge" id="proxy-status-badge" style="font-size: 0.75rem; border-radius: 20px; padding: 2px 8px; font-weight: 600;">检测中...</span>
                     </h3>
-                    <div style="font-size: 0.85rem; color: var(--text-muted); display: flex; gap: 12px; align-items: center;">
+                    <div style="font-size: 0.85rem; color: var(--text-muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                        <select id="proxy-mode-select" class="form-select" onchange="ChannelsLoginPage.changeProxyMode(this.value)" style="padding: 4px 10px; font-size: 0.78rem; width: auto; min-width: 190px;" title="选择使用系统代理或仅监听本地端口配合微信内置代理">
+                            <option value="system">代理模式：系统代理（自动）</option>
+                            <option value="manual">代理模式：微信内置代理（不改系统）</option>
+                        </select>
                         <span id="cert-status-badge" style="display: flex; align-items: center; gap: 4px;">CA 证书: <strong style="color: #ff9900;">检测中</strong></span>
                         <button class="btn btn-secondary btn-sm" onclick="ChannelsLoginPage.checkProxyStatus()" style="padding: 4px 10px; font-size: 0.78rem;">🔄 刷新诊断</button>
                         <button class="btn btn-secondary btn-sm" onclick="Router.navigate('channels_hub')" style="padding: 4px 10px; font-size: 0.78rem;">📥 采集与队列</button>
@@ -123,6 +127,7 @@ const ChannelsLoginPage = {
                         </button>
                     </div>
                 </div>
+                <div id="manual-proxy-guide" style="display:none;margin:0 var(--spacing-md) var(--spacing-md);padding:10px 14px;border-radius:8px;font-size:0.84rem;line-height:1.55;background:rgba(49,130,206,0.08);border:1px solid rgba(49,130,206,0.28);color:var(--text-primary);"></div>
                 <div id="liteapp-config-banner" style="display:none;margin:0 var(--spacing-md) var(--spacing-md);padding:10px 14px;border-radius:8px;font-size:0.84rem;line-height:1.55;"></div>
             </div>
         `;
@@ -281,7 +286,33 @@ const ChannelsLoginPage = {
         const installBtn = document.getElementById('btn-install-cert');
         const uninstallBtn = document.getElementById('btn-uninstall-cert');
         const restoreBtn = document.getElementById('btn-restore-liteapp');
+        const modeSelect = document.getElementById('proxy-mode-select');
+        const manualGuide = document.getElementById('manual-proxy-guide');
         const liteappBanner = document.getElementById('liteapp-config-banner');
+        const cfgMode = status.configured_proxy_mode || status.proxy_mode || 'system';
+        const activeMode = status.proxy_mode || cfgMode;
+        const port = status.proxy_port || 5202;
+        if (modeSelect && modeSelect.value !== cfgMode) {
+            modeSelect.value = cfgMode;
+        }
+        if (manualGuide) {
+            if (cfgMode === 'manual' || activeMode === 'manual') {
+                const addr = `127.0.0.1:${port}`;
+                manualGuide.style.display = 'block';
+                manualGuide.innerHTML = `
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <div>
+                            <strong>🧭 微信内置代理模式（不修改系统代理，不影响 Clash / Surge 等）：</strong>
+                            请在微信「设置 → 网络代理设置」中填入地址 <code>127.0.0.1</code>、端口 <code>${port}</code>${status.proxy_running ? '（当前已开始监听）' : '（点击启动同步助手后开始监听）'}。
+                        </div>
+                        <button class="btn btn-secondary btn-sm" onclick="ChannelsLoginPage.copyProxyAddr('${addr}')">📋 复制 ${addr}</button>
+                    </div>
+                `;
+            } else {
+                manualGuide.style.display = 'none';
+                manualGuide.innerHTML = '';
+            }
+        }
         
         if (!proxyBadge || !toggleBtn) return;
         
@@ -324,19 +355,21 @@ const ChannelsLoginPage = {
             const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
             const hb = status.heartbeat || {};
             const lcStatus = lc ? lc.status : 'not_found';
-            const lcCls = (lcStatus === 'disabled' || lcStatus === 'patched') ? 'ok' : ((lcStatus === 'enabled' || lcStatus === 'deferred' || lcStatus === 'tcc_blocked') ? 'warn' : 'idle');
+            const lcCls = (lcStatus === 'disabled' || lcStatus === 'patched') ? 'ok' : ((lcStatus === 'enabled' || lcStatus === 'deferred' || lcStatus === 'tcc_blocked' || lcStatus === 'unknown') ? 'warn' : 'idle');
             const lcText = (lcStatus === 'disabled' || lcStatus === 'patched')
                 ? '已关闭 (handleFinder=false)'
                 : (lcStatus === 'enabled' || lcStatus === 'deferred')
                     ? '灰度已开启 (阻断注入)'
-                    : (lcStatus === 'tcc_blocked' ? '沙盒权限受限' : '未检测到/旧版');
+                    : (lcStatus === 'unknown')
+                        ? '未显式设置 (需核验)'
+                        : (lcStatus === 'tcc_blocked' ? '沙盒权限受限' : '未检测到/旧版');
             const hbCls = hb.connected ? (hb.api_ready ? 'ok' : 'warn') : 'idle';
             const hbText = hb.connected
                 ? `已连通 (${hb.mode === 'liteapp' ? 'LiteApp' : 'Web'} · ${hb.ready_apis || 0} API)`
                 : '未检测到微信页面';
             const upText = status.upstream_proxy ? `链式: ${status.upstream_proxy}` : '直连出网';
             diagGrid.innerHTML = `
-                <div class="ch-diag-item"><span class="ch-dot ${status.proxy_running ? 'ok' : 'idle'}"></span><div class="ch-diag-body"><div class="ch-diag-label">本地代理</div><div class="ch-diag-value">${status.proxy_running ? `127.0.0.1:${esc(status.proxy_port || 5202)}` : '未启动'}</div></div></div>
+                <div class="ch-diag-item"><span class="ch-dot ${status.proxy_running ? 'ok' : 'idle'}"></span><div class="ch-diag-body"><div class="ch-diag-label">本地代理</div><div class="ch-diag-value">${status.proxy_running ? `127.0.0.1:${esc(port)} (${activeMode === 'manual' ? '微信内置' : '系统代理'})` : `未启动 (${cfgMode === 'manual' ? '微信内置' : '系统代理'})`}</div></div></div>
                 <div class="ch-diag-item"><span class="ch-dot ${status.cert_installed ? 'ok' : 'warn'}"></span><div class="ch-diag-body"><div class="ch-diag-label">CA 根证书</div><div class="ch-diag-value">${status.cert_installed ? '已受系统信任' : '未信任'}</div></div></div>
                 <div class="ch-diag-item"><span class="ch-dot ${status.upstream_proxy ? 'ok' : 'idle'}"></span><div class="ch-diag-body"><div class="ch-diag-label">上游 VPN 探测</div><div class="ch-diag-value" title="${esc(upText)}">${esc(upText)}</div></div></div>
                 <div class="ch-diag-item"><span class="ch-dot ${lcCls}"></span><div class="ch-diag-body"><div class="ch-diag-label">LiteApp 灰度</div><div class="ch-diag-value">${esc(lcText)}</div></div></div>
@@ -357,12 +390,27 @@ const ChannelsLoginPage = {
                 liteappBanner.style.border = '1px solid rgba(255, 149, 0, 0.35)';
                 liteappBanner.style.color = 'var(--text-primary)';
                 liteappBanner.innerHTML = `<strong>⚠️ 检测到微信 4.2.x 视频号 LiteApp 灰度已开启（handleFinder=true）：</strong>该模式下微信本地渲染视频号，页面不走代理会导致无法注入按钮。请先彻底退出微信，再点击「🔧 关闭 LiteApp 灰度」。${filesHtml}`;
+            } else if (lc.status === 'unknown') {
+                const filesHtml = (lc.active_files || []).map(f =>
+                    `<div style="font-family:monospace;font-size:0.78rem;word-break:break-all;margin-top:4px;">[${esc(f.version)}] ${esc(f.path)} (handleFinder=${esc(f.handle_finder === null || f.handle_finder === undefined ? '未设置' : f.handle_finder)})</div>`
+                ).join('');
+                liteappBanner.style.display = 'block';
+                liteappBanner.style.background = 'rgba(255, 149, 0, 0.12)';
+                liteappBanner.style.border = '1px solid rgba(255, 149, 0, 0.35)';
+                liteappBanner.style.color = 'var(--text-primary)';
+                liteappBanner.innerHTML = `<strong>⚠️ LiteApp 灰度状态待核验：</strong>${esc(lc.message)}${filesHtml}`;
             } else if (lc.status === 'patched' || lc.status === 'disabled') {
+                const hb = status.heartbeat || {};
+                const verifyHint = !hb.connected
+                    ? (lc.wechat_running
+                        ? '<div style="margin-top:4px;font-size:0.8rem;color:var(--text-secondary);">提示：检测到微信正在运行但尚未收到新页面心跳。若刚修改过配置，请彻底退出并重开微信（macOS 按 Command+Q），再打开任意视频号页面核验按钮是否出现。</div>'
+                        : '<div style="margin-top:4px;font-size:0.8rem;color:var(--text-secondary);">提示：打开微信并进入视频号页面后，上方「微信页面心跳」变为已连通，即表示 Web 注入真实生效。</div>')
+                    : '';
                 liteappBanner.style.display = 'block';
                 liteappBanner.style.background = 'rgba(7, 193, 96, 0.08)';
                 liteappBanner.style.border = '1px solid rgba(7, 193, 96, 0.25)';
                 liteappBanner.style.color = 'var(--text-primary)';
-                liteappBanner.innerHTML = `<strong>✅ LiteApp 灰度自检通过：</strong><code>handleFinder=false</code>（已禁用视频号原生灰度接管${lc.has_backup ? '，原配置已备份' : ''}）。`;
+                liteappBanner.innerHTML = `<strong>✅ LiteApp 灰度自检通过：</strong><code>handleFinder=false</code>（已禁用视频号原生灰度接管${lc.has_backup ? '，原配置已备份' : ''}）。${verifyHint}`;
             } else if (lc.status === 'tcc_blocked') {
                 liteappBanner.style.display = 'block';
                 liteappBanner.style.background = 'rgba(255, 149, 0, 0.12)';
@@ -389,8 +437,8 @@ const ChannelsLoginPage = {
         try {
             const status = await API.channels.getProxyStatus();
             if (status.proxy_running) {
-                await API.channels.stopProxy();
-                Toast.success('同步助手及系统代理已成功关闭');
+                const stopRes = await API.channels.stopProxy();
+                Toast.success((stopRes && stopRes.message) || '同步助手已成功关闭');
             } else {
                 Toast.info('正在启动服务，请注意系统弹窗并允许证书安装...');
                 const res = await API.channels.startProxy();
@@ -398,7 +446,7 @@ const ChannelsLoginPage = {
                     Toast.warning(res.warning || '代理已启动，但 CA 证书尚未受信任，请手动导入证书');
                     this.showManualCertGuide(res.cert_path, res.warning);
                 } else {
-                    Toast.success('同步助手启动成功！已配置系统代理');
+                    Toast.success((res && res.message) || '同步助手启动成功！');
                 }
                 const cc = res && res.cache_cleanup;
                 const lc = res && res.liteapp_config;
@@ -430,6 +478,27 @@ const ChannelsLoginPage = {
             Toast.error('同步助手操作失败: ' + err.message);
         } finally {
             if (toggleBtn) toggleBtn.disabled = false;
+        }
+    },
+
+    async changeProxyMode(mode) {
+        try {
+            const res = await API.channels.setProxyMode(mode);
+            if (res && res.restart_required) {
+                Toast.warning(res.message || '代理模式已保存，请重启同步助手生效');
+            } else {
+                Toast.success((res && res.message) || '代理模式已更新');
+            }
+            await this.checkProxyStatus();
+        } catch (err) {}
+    },
+
+    async copyProxyAddr(addr) {
+        try {
+            await navigator.clipboard.writeText(addr);
+            Toast.success(`已复制代理地址: ${addr}`);
+        } catch (_) {
+            Toast.warning(`请手动复制: ${addr}`);
         }
     },
 

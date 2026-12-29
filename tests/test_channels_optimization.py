@@ -1530,6 +1530,111 @@ class TestLiteAppEngineConfigAndProxyRecovery(unittest.TestCase):
             r_win = self.client.post("/api/channels/open-privacy-settings")
             self.assertEqual(r_win.status_code, 400)
 
+    def test_missing_handle_finder_reports_unknown_until_explicitly_patched(self):
+        ch = self.channels
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            radium_root = td_path / "radium"
+            data_dir = td_path / "app_data"
+            data_dir.mkdir(parents=True)
+            cfg_20 = self._write_engine_config(
+                radium_root, "20", {"featureSwitch": {"otherFlag": True}}
+            )
+
+            with mock.patch.object(ch, "DATA_DIR", data_dir), \
+                 mock.patch.object(ch, "is_wechat_running", return_value=False), \
+                 mock.patch.object(ch, "detect_wechat_version", return_value="4.2.1.0"):
+                info = ch.inspect_channels_liteapp_config([radium_root])
+                self.assertEqual(info["status"], "unknown")
+                self.assertIsNone(info["active_files"][0]["handle_finder"])
+                self.assertIn("无法确认", info["message"])
+
+                # Auto mode (only_if_enabled=True) must NOT silently claim already_disabled
+                auto_res = ch.patch_channels_liteapp_config([radium_root], only_if_enabled=True)
+                self.assertEqual(auto_res["status"], "unknown")
+                self.assertEqual(auto_res["patched"], 0)
+
+                # Explicit manual patch writes handleFinder=false and becomes disabled
+                manual_res = ch.patch_channels_liteapp_config([radium_root], only_if_enabled=False)
+                self.assertEqual(manual_res["status"], "patched")
+                self.assertEqual(manual_res["patched"], 1)
+                self.assertFalse(json.loads(cfg_20.read_text("utf-8"))["featureSwitch"]["handleFinder"])
+                self.assertEqual(ch.inspect_channels_liteapp_config([radium_root])["status"], "disabled")
+
+    def test_macos_verify_cert_rejects_denied_or_untrusted_cert(self):
+        import backend.mitm_proxy as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_ca = Path(td) / "ca.crt"
+            fake_ca.write_text("DUMMY", encoding="utf-8")
+            mp._cert_trusted_cache["ts"] = 0.0
+
+            # Even if cert exists in keychain, verify-cert failure (e.g. Never Trust / Deny) MUST return False
+            def fake_run_denied(cmd, **kwargs):
+                if cmd[:2] == ["security", "find-certificate"]:
+                    return mock.MagicMock(returncode=0, stdout="keychain", stderr="")
+                if cmd[:2] == ["security", "verify-cert"]:
+                    return mock.MagicMock(returncode=1, stdout="", stderr="SecTrustEvaluate error")
+                return mock.MagicMock(returncode=0, stdout='Number of trust settings : 1\n', stderr="")
+
+            with mock.patch.object(mp.sys, "platform", "darwin"), \
+                 mock.patch.object(mp, "CA_CERT_PATH", fake_ca), \
+                 mock.patch.object(mp.subprocess, "run", side_effect=fake_run_denied) as run_mock:
+                self.assertFalse(mp.check_cert_trusted(force=True))
+                called_cmds = [c[0][0][:2] for c in run_mock.call_args_list]
+                self.assertIn(["security", "verify-cert"], called_cmds)
+
+            # verify-cert success returns True
+            def fake_run_ok(cmd, **kwargs):
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mp.sys, "platform", "darwin"), \
+                 mock.patch.object(mp, "CA_CERT_PATH", fake_ca), \
+                 mock.patch.object(mp.subprocess, "run", side_effect=fake_run_ok):
+                self.assertTrue(mp.check_cert_trusted(force=True))
+
+    def test_manual_proxy_mode_never_modifies_system_proxy(self):
+        import backend.mitm_proxy as mp
+        ch = self.channels
+
+        mgr = mp.ProxyManager()
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout.readline.side_effect = ["WORKER_READY\n", ""]
+
+        with mock.patch.object(mp, "ensure_ca_certificates"), \
+             mock.patch.object(mp, "install_system_cert", return_value=True), \
+             mock.patch.object(mp, "prepare_mitm_confdir", return_value="/tmp/mitm"), \
+             mock.patch.object(mp, "detect_upstream_proxy", return_value=""), \
+             mock.patch.object(mp, "get_worker_python", return_value="python3"), \
+             mock.patch.object(mp, "set_system_proxy") as sys_proxy_mock, \
+             mock.patch.object(mp.subprocess, "Popen", return_value=fake_proc), \
+             mock.patch.object(mp, "_set_no_proxy"), \
+             mock.patch.object(mp, "_restore_no_proxy"), \
+             mock.patch("backend.channels.prepare_channels_liteapp_cache", return_value={"status": "clean"}), \
+             mock.patch("backend.channels.patch_channels_liteapp_config", return_value={"status": "disabled"}), \
+             mock.patch("select.select", return_value=([fake_proc.stdout], [], [])), \
+             mock.patch.object(mgr, "_is_port_listening", return_value=False):
+            self.assertTrue(mgr.start(proxy_mode="manual"))
+            self.assertEqual(mgr.proxy_mode, "manual")
+            self.assertFalse(mgr._system_proxy_enabled)
+            sys_proxy_mock.assert_not_called()
+
+            mgr.stop()
+            sys_proxy_mock.assert_not_called()
+
+        # Route /api/channels/proxy/mode validates & saves setting
+        saved_store = {"channels_proxy_mode": "system"}
+        with mock.patch.object(ch, "get_settings", side_effect=lambda: dict(saved_store)), \
+             mock.patch.object(ch, "save_settings", side_effect=lambda s: saved_store.update(s)), \
+             mock.patch.object(mp.ProxyManager, "get_instance", return_value=mgr):
+            bad = self.client.post("/api/channels/proxy/mode", json={"mode": "invalid"})
+            self.assertEqual(bad.status_code, 400)
+            ok = self.client.post("/api/channels/proxy/mode", json={"mode": "manual"})
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.get_json()["configured_proxy_mode"], "manual")
+            self.assertEqual(saved_store["channels_proxy_mode"], "manual")
+
 
 class TestChannelsP0P1Enhancements(unittest.TestCase):
     def setUp(self):

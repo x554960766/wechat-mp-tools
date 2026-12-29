@@ -91,9 +91,10 @@ def ensure_bili_dirs():
     BILI_DIR.mkdir(parents=True, exist_ok=True)
 
 def clean_filename(filename: str) -> str:
-    filename = re.sub(r'[\\/:*?"<>|\n\r\t]', "", filename)
-    filename = filename.strip().replace(" ", "_")
-    return filename[:80] if filename else "untitled"
+    from backend.media_output import finalize_filename_component
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "", str(filename or ""))
+    cleaned = cleaned.strip().replace(" ", "_")
+    return finalize_filename_component(cleaned, max_chars=80, max_bytes=180, fallback="untitled")
 
 def add_history_item(title: str, item_type: str, file_path: str, size_bytes: int, bvid: str = ""):
     source = ""

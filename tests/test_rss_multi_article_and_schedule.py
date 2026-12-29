@@ -364,6 +364,41 @@ class TestRssSchedulerMultiArticle:
         delay_sec = updated["next_fetch_time"] - before
         assert 3 * 60 <= delay_sec <= 10 * 60
 
+    def test_fetch_for_account_keeps_first_page_when_second_page_fails_and_sanitizes_dir(self, isolated_rss, monkeypatch):
+        sched = isolated_rss.scheduler
+        sub = sched.subscribe("fake_dots", nickname="卡兹克...", interval_minutes=60)
+
+        page1 = [
+            {
+                "id": "r_1",
+                "title": "第1页新文章...",
+                "link": "https://mp.weixin.qq.com/s/page1art1",
+                "update_time": 1797580000,
+            }
+        ]
+        fetch_mock = MagicMock(side_effect=[
+            (page1, 20, True),
+            RuntimeError("mp/chapters 请求无响应"),
+            RuntimeError("mp/chapters 请求无响应"),
+        ])
+        seen_out_dirs = []
+
+        def fake_download(url, out_dir, title_hint, review_id="", publish_time_hint=0):
+            seen_out_dirs.append(Path(out_dir))
+            return {"success": True, "title": title_hint, "path": str(out_dir), "publish_time": 1797580000}
+
+        monkeypatch.setattr(articles_module, "_fetch_articles_page", fetch_mock)
+        monkeypatch.setattr("backend.downloader.download_single_article", fake_download)
+        monkeypatch.setattr("backend.rss_scheduler.time.sleep", lambda *_: None)
+        monkeypatch.setattr("backend.request_profile.sleep_throttled", lambda *a, **k: None)
+
+        sched._fetch_for_account(sub)
+
+        updated = sched.get_subscription("fake_dots")
+        assert updated["last_fetch_count"] == 1
+        assert "无响应" in (updated["last_error"] or "")
+        assert seen_out_dirs and seen_out_dirs[0].name == "卡兹克"
+
 
 class TestRssTimeWindowScheduling:
     def test_schedule_matching_precedence_and_cross_midnight(self, isolated_rss):

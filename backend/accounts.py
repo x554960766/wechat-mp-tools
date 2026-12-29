@@ -247,7 +247,7 @@ def search_accounts():
             else:
                 break
 
-        if resp and resp.status_code == 200:
+        if resp is not None and resp.status_code == 200:
             books = resp.json().get("books", [])
             for b in books:
                 b_info = b.get("bookInfo", {})
@@ -533,7 +533,7 @@ def get_user_subscribed_mps():
         if throttled or is_waterwall_active():
             break
         r = _safe_get(f"https://i.weread.qq.com/mp/list?listType={lt}&count=50&synckey=0")
-        if r:
+        if r is not None:
             items = r.json().get("lists", []) or r.json().get("items", []) or []
             for it in items:
                 b_info = it.get("bookInfo", it)
@@ -558,7 +558,7 @@ def get_user_subscribed_mps():
     # 2. 从官方书架接口 /shelf/sync 补充已加入书架的公众号 (对齐官方 BaseShelfService 参数)
     if not throttled and not is_waterwall_active():
         r_shelf = _safe_get("https://i.weread.qq.com/shelf/sync?synckey=0&teenmode=0&album=1&onlyBookid=0&localBookCount=0")
-        if r_shelf:
+        if r_shelf is not None:
             for b in r_shelf.json().get("books", []):
                 bid = b.get("bookId", "")
                 if (bid.startswith("MP_") or "MP_WXS" in bid) and bid not in seen_ids:

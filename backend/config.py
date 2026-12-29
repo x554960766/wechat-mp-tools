@@ -17,7 +17,7 @@ from pathlib import Path
 from backend.runtime import app_dir
 
 # ── 版本号 ────────────────────────────────────────────────
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 
 # ── 路径配置 ──────────────────────────────────────────────
 SCRIPT_DIR = app_dir()
@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     "channels_download_retries": 3,
     "channels_browse_capture": True,
     "channels_browse_max_items": 500,
+    "channels_proxy_mode": "system",
     "download_dir": str(OUTPUT_DIR),
     "page_size": 10,
     "max_articles": 50,

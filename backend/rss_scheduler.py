@@ -712,7 +712,7 @@ class RssScheduler:
 
     def _fetch_for_account(self, sub: dict):
         """为单个订阅抓取最新文章并执行离线下载（由线程池调度）"""
-        from backend.articles import _fetch_articles_page, merge_articles_into_list_cache
+        from backend.articles import _fetch_articles_page, _safe_account_dirname, merge_articles_into_list_cache
         from backend.downloader import download_single_article
         from backend.request_profile import sleep_throttled
         from backend.config import load_json, save_json, DOWNLOAD_HISTORY_FILE, OUTPUT_DIR, get_settings
@@ -759,16 +759,40 @@ class RssScheduler:
             max_pages = 5 # 限制最大翻页数，防死循环
 
             try:
+                from backend.waterwall import is_waterwall_active
                 for page_idx in range(max_pages):
-                    res = _fetch_articles_page(
-                        fakeid,
-                        begin=begin,
-                        count=count,
-                        account_name=nickname,
-                        allow_cover_fallback=False,
-                        wait_on_rate_limit=True,
-                        bypass_cache=True,
-                    )
+                    res = None
+                    page_err = None
+                    for page_att in range(2):
+                        try:
+                            res = _fetch_articles_page(
+                                fakeid,
+                                begin=begin,
+                                count=count,
+                                account_name=nickname,
+                                allow_cover_fallback=False,
+                                wait_on_rate_limit=True,
+                                bypass_cache=True,
+                            )
+                            page_err = None
+                            break
+                        except PermissionError:
+                            raise
+                        except Exception as pe:
+                            page_err = pe
+                            if is_waterwall_active() or page_att >= 1:
+                                break
+                            time.sleep(random.uniform(1.5, 3.0))
+
+                    if page_err is not None:
+                        list_fetch_failed = True
+                        last_error = str(page_err)
+                        logger.warning(
+                            "RSS 列表 [%s] page=%d 拉取失败（保留前 %d 条已获取文章）: %s",
+                            nickname, page_idx, len(observed_articles), page_err,
+                        )
+                        break
+
                     page_articles, _total, can_continue = res[0], res[1], res[2]
                     if not page_articles:
                         logger.info("RSS 列表 [%s] page=%d 空页停止 (can_continue=%s)", nickname, page_idx, can_continue)
@@ -825,7 +849,7 @@ class RssScheduler:
                     # 准备下载目录
                     settings = get_settings()
                     download_dir = Path(settings.get("download_dir") or str(OUTPUT_DIR))
-                    out_dir = download_dir / nickname
+                    out_dir = download_dir / _safe_account_dirname(nickname)
                     out_dir.mkdir(parents=True, exist_ok=True)
 
                     delay = settings.get("request_delay", 0.8)

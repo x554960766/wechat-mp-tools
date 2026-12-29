@@ -157,14 +157,18 @@ _EDGE_STRIP_CHARS = ". "
 
 def clean_filename(filename: str, max_length: int = 80) -> str:
     """清理文件名：只处理底层真正不能落盘的非法字符与控制字符，保留 #话题、连续空格等合法内容"""
+    from backend.media_output import finalize_filename_component
     if not filename:
         return "untitled"
     filename = filename.replace("\n", " ").replace("\r", " ").replace("\t", " ")
     filename = _ILLEGAL_FILENAME_CHARS_RE.sub("_", filename)
-    filename = filename.strip(_EDGE_STRIP_CHARS)
-    if len(filename) > max_length:
-        filename = filename[:max_length].rstrip(_EDGE_STRIP_CHARS)
-    return filename if filename else "untitled"
+    return finalize_filename_component(
+        filename,
+        max_chars=max_length,
+        max_bytes=180,
+        fallback="untitled",
+        strip_chars=_EDGE_STRIP_CHARS,
+    )
 
 
 def generate_ms_token(size: int = 107) -> str:

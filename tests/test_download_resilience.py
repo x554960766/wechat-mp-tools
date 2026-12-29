@@ -221,6 +221,239 @@ class DownloadResilienceTests(unittest.TestCase):
 
         self.assertEqual(settings["download_dir"], str(config.OUTPUT_DIR))
 
+    def test_issue66_sanitize_windows_trailing_dots_and_reserved_names(self):
+        # Exact title pattern from GitHub issue #66
+        raw_title = "实测GPT-6.3 Astra，抱歉，这次我真的眩晕瘫坐了..."
+        safe = downloader.sanitize(raw_title)
+        self.assertEqual(safe, "实测GPT-6.3 Astra，抱歉，这次我真的眩晕瘫坐了")
+        self.assertFalse(safe.endswith((".", " ", "_")))
+
+        # Trailing dots exposed by truncation
+        trunc = downloader.sanitize("a" * 58 + "...")
+        self.assertEqual(trunc, "a" * 58)
+
+        # Edge cases: all dots/spaces, leading dots, control chars, Windows reserved names
+        self.assertEqual(downloader.sanitize("..."), "article")
+        self.assertEqual(downloader.sanitize("  .foo. . "), "foo")
+        self.assertEqual(downloader.sanitize("a\x00b\nb"), "a_b_b")
+        self.assertEqual(downloader.sanitize("CON"), "_CON")
+        self.assertEqual(downloader.sanitize("nul.txt"), "_nul.txt")
+
+        # _build_article_file_base also guards trailing dots/spaces
+        self.assertEqual(
+            downloader._build_article_file_base("标题...", 0, False),
+            "标题",
+        )
+        self.assertTrue(
+            downloader._build_article_file_base("标题...", 1797580000, True).startswith("标题_2026-")
+        )
+
+        # _safe_account_dirname strips trailing dots, spaces, control chars and reserved names
+        self.assertEqual(articles._safe_account_dirname("测试号... "), "测试号")
+        self.assertEqual(articles._safe_account_dirname("AUX"), "_AUX")
+
+    def test_issue66_real_requests_response_499_not_reported_as_no_response(self):
+        import requests
+
+        resp_499 = requests.Response()
+        resp_499.status_code = 499
+        resp_499._content = b'{"errcode":-2014,"errmsg":"freq limit"}'
+        resp_499.headers["Content-Type"] = "application/json"
+        # Confirm the exact requests quirk: bool(Response(499)) is False
+        self.assertFalse(bool(resp_499))
+
+        session = MagicMock()
+        session.get.return_value = resp_499
+        with patch.object(articles, "MP_CHAPTERS_CACHE", {}), \
+             patch.object(articles, "get_weread_session", return_value=session), \
+             patch.object(articles, "borrow_weread_session", return_value=("acc1", "vid1", "tok1", {})), \
+             patch.object(articles.account_pool, "has_other_active_account", return_value=False), \
+             patch.object(articles.account_pool, "report"), \
+             patch("backend.weread_signer.pace_weread_request"), \
+             patch("backend.weread_signer.mark_rate_limited", return_value=15), \
+             patch("backend.waterwall.detect_waterwall", return_value=None), \
+             patch("backend.waterwall.record_failure"), \
+             patch("backend.waterwall.WATERWALL", {"active": False}), \
+             patch("backend.articles.time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                articles._fetch_articles_page("MP_WXS_1001", 0, 20, allow_cover_fallback=False)
+
+        msg = str(ctx.exception)
+        self.assertIn("499", msg)
+        self.assertIn("-2014", msg)
+        self.assertNotIn("无响应", msg)
+
+    def test_issue66_fetch_articles_page_retries_transient_502(self):
+        import requests
+
+        resp_502 = requests.Response()
+        resp_502.status_code = 502
+        resp_502._content = b"Bad Gateway"
+
+        resp_200 = requests.Response()
+        resp_200.status_code = 200
+        resp_200._content = b'{"data":[{"reviewId":"123_1","mpInfo":{"title":"ok","doc_url":"https://mp.weixin.qq.com/s/abc123","createTime":1797580000}}],"hasMore":false}'
+        resp_200.headers["Content-Type"] = "application/json"
+
+        session = MagicMock()
+        session.get.side_effect = [resp_502, resp_200]
+        with patch.object(articles, "MP_CHAPTERS_CACHE", {}), \
+             patch.object(articles, "get_weread_session", return_value=session), \
+             patch.object(articles, "borrow_weread_session", return_value=("acc1", "vid1", "tok1", {})), \
+             patch.object(articles, "_resolve_review_info", return_value={
+                 "title": "ok",
+                 "doc_url": "https://mp.weixin.qq.com/s/abc123",
+                 "create_time": 1797580000,
+             }), \
+             patch("backend.weread_signer.pace_weread_request"), \
+             patch("backend.waterwall.detect_waterwall", return_value=None), \
+             patch("backend.waterwall.WATERWALL", {"active": False}), \
+             patch("backend.articles.sleep_backoff"):
+            arts, _, can_continue = articles._fetch_articles_page("MP_WXS_1001", 0, 20, allow_cover_fallback=False)
+
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(len(arts), 1)
+        self.assertFalse(can_continue)
+
+    def test_issue66_range_download_preserves_partial_progress_and_uses_cache_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            history_file = tmp_path / "download_history.json"
+            fake_settings = {
+                "download_dir": str(tmp_path),
+                "request_delay": 0.0,
+                "max_retries": 1,
+            }
+
+            # Fast virtual clock so cancelable backoff waits complete instantly
+            clock = [1000.0]
+
+            def _fake_sleep(sec):
+                clock[0] += float(sec or 0.0)
+
+            # Case 1: Page 1 succeeds, page 2 fails after retries -> keeps progress as completed
+            tid1 = "range_partial_1"
+            with articles._download_lock:
+                articles._download_tasks[tid1] = {
+                    "status": "running", "total": 0, "completed": 0, "failed": 0,
+                    "scanned": 0, "current": "", "results": [], "start_time": 0.0,
+                    "cancel_requested": False, "stop_reason": "",
+                }
+            page1 = [{"title": "第1篇", "link": "https://mp.weixin.qq.com/s/test1", "update_time": 1797580000}]
+            with patch.object(articles, "get_settings", return_value=fake_settings), \
+                 patch.object(articles, "DOWNLOAD_HISTORY_FILE", history_file), \
+                 patch.object(articles, "_fetch_articles_page", side_effect=[
+                     (page1, 2, True),
+                     RuntimeError("mp/chapters 请求无响应"),
+                     RuntimeError("mp/chapters 请求无响应"),
+                     RuntimeError("mp/chapters 请求无响应"),
+                 ]) as fetch_mock, \
+                 patch.object(articles, "_download_article_into_task") as dl_mock, \
+                 patch("backend.waterwall.is_waterwall_active", return_value=False), \
+                 patch("backend.articles.time.time", side_effect=lambda: clock[0]), \
+                 patch("backend.articles.time.sleep", side_effect=_fake_sleep), \
+                 patch("backend.articles.sleep_throttled"):
+                articles._do_range_download(tid1, "MP_WXS_1", "测试号", 1797500000, 1797600000, "", 10)
+
+            with articles._download_lock:
+                t1 = articles._download_tasks.pop(tid1)
+            self.assertEqual(t1["status"], "completed")
+            self.assertEqual(t1["scanned"], 1)
+            self.assertIn("已保留前 1 篇进度", t1["stop_reason"])
+            self.assertEqual(dl_mock.call_count, 1)
+            self.assertEqual(fetch_mock.call_count, 4)
+
+            # Case 2: Page 1 fails -> falls back to local article list cache
+            tid2 = "range_cache_2"
+            with articles._download_lock:
+                articles._download_tasks[tid2] = {
+                    "status": "running", "total": 0, "completed": 0, "failed": 0,
+                    "scanned": 0, "current": "", "results": [], "start_time": 0.0,
+                    "cancel_requested": False, "stop_reason": "",
+                }
+            cached_payload = {
+                "articles": [{"title": "缓存文章", "link": "https://mp.weixin.qq.com/s/cache1", "update_time": 1797580000}]
+            }
+            with patch.object(articles, "get_settings", return_value=fake_settings), \
+                 patch.object(articles, "DOWNLOAD_HISTORY_FILE", history_file), \
+                 patch.object(articles, "_fetch_articles_page", side_effect=RuntimeError("mp/chapters 请求无响应")), \
+                 patch.object(articles, "get_article_list_cache", return_value=cached_payload), \
+                 patch.object(articles, "_download_article_into_task") as dl_mock2, \
+                 patch("backend.waterwall.is_waterwall_active", return_value=False), \
+                 patch("backend.articles.time.time", side_effect=lambda: clock[0]), \
+                 patch("backend.articles.time.sleep", side_effect=_fake_sleep), \
+                 patch("backend.articles.sleep_throttled"):
+                articles._do_range_download(tid2, "MP_WXS_1", "测试号", 1797500000, 1797600000, "", 10)
+
+            with articles._download_lock:
+                t2 = articles._download_tasks.pop(tid2)
+            self.assertEqual(t2["status"], "completed")
+            self.assertEqual(t2["scanned"], 1)
+            self.assertIn("已降级使用本地缓存列表", t2["stop_reason"])
+            self.assertEqual(dl_mock2.call_count, 1)
+
+    def test_cross_platform_sanitizers_macos_utf8_limit_and_open_folder_safety(self):
+        import unicodedata
+        from flask import Flask
+        from backend import bilibili, douyin, kuaishou, media_output, xiaohongshu
+
+        # 60 emojis = 240 UTF-8 bytes -> must clamp <= 180 bytes so macOS APFS 255-byte limit is safe
+        emoji_60 = "🎉" * 60
+        for fn in (
+            downloader.sanitize,
+            articles._safe_account_dirname,
+            bilibili.clean_filename,
+            kuaishou.clean_filename,
+            xiaohongshu.clean_filename,
+            douyin.clean_filename,
+        ):
+            out = fn(emoji_60)
+            self.assertLessEqual(len(out.encode("utf-8")), 180)
+            self.assertTrue(out)
+
+        # NFD -> NFC normalization (macOS paste compatibility)
+        nfd = unicodedata.normalize("NFD", "café...")
+        self.assertEqual(downloader.sanitize(nfd), unicodedata.normalize("NFC", "café"))
+
+        # Platform-specific sanitizer contracts preserved
+        self.assertEqual(bilibili.clean_filename("标题... "), "标题")
+        self.assertEqual(bilibili.clean_filename("CON.mp4"), "_CON.mp4")
+        self.assertEqual(kuaishou.clean_filename("作品...\x00"), "作品")
+        self.assertEqual(kuaishou.clean_filename("AUX"), "_AUX")
+        self.assertEqual(xiaohongshu.clean_filename(""), "")
+        self.assertEqual(xiaohongshu.clean_filename("..."), "")
+        self.assertEqual(xiaohongshu.clean_filename("你好 世界..."), "你好_世界")
+        self.assertEqual(douyin.clean_filename("a  b..."), "a  b")
+        self.assertEqual(douyin.clean_filename("NUL"), "_NUL")
+        self.assertEqual(media_output.clean_component("CON.txt"), "_CON.txt")
+        self.assertEqual(media_output.media_stem("id", "标题..."), "id_标题")
+
+        # Real macOS filesystem creation check with sanitized emoji + ellipsis title
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            safe_dir = downloader.sanitize("实测GPT-6.3 Astra，抱歉，这次我真的眩晕瘫坐了...")
+            file_base = downloader._build_article_file_base(safe_dir, 1797580000, True)
+            media_dir = base / file_base / "media"
+            media_dir.mkdir(parents=True, exist_ok=True)
+            self.assertTrue(media_dir.is_dir())
+
+            # open_folder sanitizes account name and ignores path traversal
+            app = Flask(__name__)
+            app.register_blueprint(articles.articles_bp)
+            client = app.test_client()
+            with patch.object(articles, "get_settings", return_value={"download_dir": str(base)}), \
+                 patch.object(articles, "desktop_available", return_value=True), \
+                 patch.object(articles.sys, "platform", "darwin"), \
+                 patch.object(articles.subprocess, "run") as run_mock:
+                r1 = client.post("/api/articles/open-folder", json={"account": "卡兹克..."})
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(run_mock.call_args[0][0], ["open", str((base / "卡兹克").resolve())])
+
+                r2 = client.post("/api/articles/open-folder", json={"account": "../../outside"})
+                self.assertEqual(r2.status_code, 200)
+                opened = Path(run_mock.call_args[0][0][1]).resolve()
+                self.assertTrue(opened.is_relative_to(base.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

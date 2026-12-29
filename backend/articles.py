@@ -331,6 +331,7 @@ def _fetch_articles_page(
         last_resp = None
         last_h = None
         last_acc = None
+        last_net_err = ""
         tried_rate_limited_accs: set[str] = set()
         waited_rate_limit = False
 
@@ -389,7 +390,7 @@ def _fetch_articles_page(
             last_acc = acc_id
             try:
                 pace_weread_request(req_url)
-                r = s.get(req_url, headers=h, timeout=10)
+                r = s.get(req_url, headers=h, timeout=15)
                 last_resp = r
 
                 # ── 优先检测腾讯防水墙 (TCaptcha) ──
@@ -439,7 +440,7 @@ def _fetch_articles_page(
                         time.sleep(0.5)
                         try:
                             pace_weread_request(req_url)
-                            r_retry = s.get(req_url, headers=h, timeout=10)
+                            r_retry = s.get(req_url, headers=h, timeout=15)
                             if r_retry.status_code == 200:
                                 return r_retry, h, acc_id
                         except Exception:
@@ -451,7 +452,7 @@ def _fetch_articles_page(
                         if activate_terminal_session(h, session=s):
                             try:
                                 pace_weread_request(req_url)
-                                r_retry = s.get(req_url, headers=h, timeout=10)
+                                r_retry = s.get(req_url, headers=h, timeout=15)
                                 if r_retry.status_code == 200:
                                     try:
                                         j_retry = r_retry.json()
@@ -483,8 +484,13 @@ def _fetch_articles_page(
                     # 频控后指数退避，避免轮换账号的瞬间形成密集重试
                     sleep_backoff(att + 1, base=0.4, cap=4.0)
                     continue
+                if r.status_code in (408, 500, 502, 503, 504):
+                    print(f"[_fetch_articles_page] 上游临时错误 HTTP {r.status_code}，退避重试 (第 {att+1} 次)...", flush=True)
+                    sleep_backoff(att + 1, base=0.5, cap=4.0)
+                    continue
                 return r, h, acc_id
             except Exception as e:
+                last_net_err = f"{type(e).__name__}: {e}"
                 logger.debug("[_fetch_articles_page] 网络异常: %s", e)
                 sleep_backoff(att + 1, base=0.5, cap=4.0)
         return last_resp, last_h, last_acc
@@ -513,7 +519,9 @@ def _fetch_articles_page(
             else:
                 url_chap = f"https://i.weread.qq.com/mp/chapters?bookId={book_id}&count={count}&offset={begin}"
             resp_chap, h_chap, acc_chap = _do_get(url_chap)
-            if resp_chap:
+            # 必须使用 is not None：requests.Response 在 HTTP >= 400 时 bool(resp) 为 False，
+            # 否则 499/429/5xx 会被误判为「mp/chapters 请求无响应」。
+            if resp_chap is not None:
                 if resp_chap.status_code == 200:
                     data = resp_chap.json()
                     errcode = data.get("errcode") if isinstance(data, dict) else None
@@ -533,12 +541,22 @@ def _fetch_articles_page(
                         has_more = bool(data.get("hasMore", len(raw_items) > 0))
                 else:
                     chapters_failed = True
-                    chapters_error = f"mp/chapters 返回 HTTP {resp_chap.status_code}"
+                    err_detail = ""
+                    try:
+                        err_body = resp_chap.json()
+                        if isinstance(err_body, dict) and err_body.get("errcode") is not None:
+                            err_detail = f" (errcode={err_body.get('errcode')})"
+                    except Exception:
+                        pass
+                    chapters_error = f"mp/chapters 返回 HTTP {resp_chap.status_code}{err_detail}"
                     if resp_chap.status_code in (429, 499):
-                        print(f"[_fetch_articles_page] mp/chapters 返回 HTTP {resp_chap.status_code}，启用多级聚合引擎安全平滑降级...", flush=True)
+                        print(f"[_fetch_articles_page] mp/chapters 返回 HTTP {resp_chap.status_code}{err_detail}，启用多级聚合引擎安全平滑降级...", flush=True)
             else:
                 chapters_failed = True
-                chapters_error = "mp/chapters 请求无响应"
+                chapters_error = (
+                    f"mp/chapters 请求无响应（{last_net_err}）"
+                    if last_net_err else "mp/chapters 请求无响应"
+                )
         except Exception as e:
             chapters_failed = True
             chapters_error = str(e)
@@ -550,7 +568,7 @@ def _fetch_articles_page(
         try:
             u_alist = f"https://i.weread.qq.com/article/list?bookId={book_id}&synckey=0"
             resp_alist, h_alist, acc_alist = _do_get(u_alist)
-            if resp_alist and resp_alist.status_code == 200:
+            if resp_alist is not None and resp_alist.status_code == 200:
                 active_headers = h_alist or active_headers
                 active_acc_id = acc_alist or active_acc_id
                 al_data = resp_alist.json()
@@ -566,7 +584,7 @@ def _fetch_articles_page(
         try:
             u_cov = f"https://i.weread.qq.com/mp/cover?bookId={book_id}"
             resp_cov, h_cov, acc_cov = _do_get(u_cov)
-            if resp_cov and resp_cov.status_code == 200:
+            if resp_cov is not None and resp_cov.status_code == 200:
                 active_headers = h_cov or active_headers
                 active_acc_id = acc_cov or active_acc_id
                 cdata = resp_cov.json()
@@ -1918,9 +1936,10 @@ def delete_history_item(index):
 
 
 def _safe_account_dirname(name: str) -> str:
-    """清理公众号目录名，移除非法路径字符及首尾点号，防止路径穿越或创建失败。"""
-    cleaned = re.sub(r'[\\/*?:"<>|]', "_", str(name or "").strip()).strip(". ")
-    return cleaned or "unknown"
+    """清理公众号目录名，移除非法/控制字符、UTF-8 字节上限保护 macOS、去首尾点号/空格及 Windows 保留名。"""
+    from backend.media_output import finalize_filename_component
+    cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f\x7f]', "_", str(name or "").strip())
+    return finalize_filename_component(cleaned, max_bytes=180, fallback="unknown")
 
 
 def _do_batch_download(task_id: str, articles: list, account_name: str):
@@ -2186,6 +2205,17 @@ def _do_range_download(
     begin = 0
     downloaded_index = 0
     stop = False
+    has_fetched_any_page = False
+    used_cache_fallback = False
+
+    def _sleep_cancelable(seconds: float) -> bool:
+        deadline = time.time() + max(0.0, seconds)
+        while time.time() < deadline:
+            with _download_lock:
+                if _download_tasks.get(task_id, {}).get("cancel_requested"):
+                    return True
+            time.sleep(min(0.25, max(0.0, deadline - time.time())))
+        return False
 
     try:
         while not stop:
@@ -2200,21 +2230,80 @@ def _do_range_download(
                     return
                 task["current"] = f"正在获取第 {begin // page_size + 1} 页"
 
-            res = _fetch_articles_page(
-                fakeid,
-                begin,
-                page_size,
-                keyword,
-                account_name=account_name,
-                allow_cover_fallback=False,
-                wait_on_rate_limit=True,
-            )
-            articles, total_count, can_continue = res[0], res[1], res[2]
-            if not articles:
-                stop = True
-                with _download_lock:
-                    _download_tasks[task_id]["stop_reason"] = "没有更多文章"
-                break
+            from backend.waterwall import is_waterwall_active
+            res = None
+            last_page_err = None
+            for page_att in range(3):
+                try:
+                    res = _fetch_articles_page(
+                        fakeid,
+                        begin,
+                        page_size,
+                        keyword,
+                        account_name=account_name,
+                        allow_cover_fallback=False,
+                        wait_on_rate_limit=True,
+                    )
+                    last_page_err = None
+                    break
+                except PermissionError:
+                    raise
+                except Exception as pe:
+                    last_page_err = pe
+                    if is_waterwall_active():
+                        break
+                    if page_att < 2:
+                        wait_s = min(10.0, 2.0 * (2 ** page_att) + random.uniform(0.2, 0.8))
+                        print(
+                            f"[_do_range_download] 获取第 {begin // page_size + 1} 页失败 ({pe})，"
+                            f"等待 {wait_s:.1f}s 后重试 ({page_att + 1}/2)...",
+                            flush=True,
+                        )
+                        if _sleep_cancelable(wait_s):
+                            with _download_lock:
+                                task = _download_tasks.get(task_id, {})
+                                task["status"] = "cancelled"
+                                task["current"] = ""
+                                task["end_time"] = time.time()
+                                task["stop_reason"] = task.get("stop_reason") or "用户请求停止"
+                            save_json(DOWNLOAD_HISTORY_FILE, history)
+                            return
+
+            if last_page_err is not None:
+                if has_fetched_any_page:
+                    with _download_lock:
+                        scanned_now = _download_tasks.get(task_id, {}).get("scanned", 0)
+                        _download_tasks[task_id]["stop_reason"] = (
+                            f"后续分页拉取失败（已保留前 {scanned_now} 篇进度）：{last_page_err}"
+                        )
+                    stop = True
+                    break
+                cached_articles = []
+                if not is_waterwall_active():
+                    try:
+                        full_cache = get_article_list_cache(fakeid, "")
+                        if full_cache and isinstance(full_cache.get("articles"), list):
+                            cached_articles = _filter_articles_by_keyword(full_cache["articles"], keyword)
+                    except Exception:
+                        cached_articles = []
+                if cached_articles:
+                    articles = cached_articles
+                    can_continue = False
+                    used_cache_fallback = True
+                    with _download_lock:
+                        _download_tasks[task_id]["stop_reason"] = (
+                            f"实时列表拉取失败（{last_page_err}），已降级使用本地缓存列表（{len(articles)} 篇）"
+                        )
+                else:
+                    raise last_page_err
+            else:
+                articles, total_count, can_continue = res[0], res[1], res[2]
+                if not articles:
+                    stop = True
+                    with _download_lock:
+                        _download_tasks[task_id]["stop_reason"] = "没有更多文章"
+                    break
+                has_fetched_any_page = True
 
             with _download_lock:
                 _download_tasks[task_id]["scanned"] += len(articles)
@@ -2286,7 +2375,7 @@ def _do_range_download(
 
             # 当前页所有具备有效时间戳的文章都早于 start_time，停止后续扫描
             valid_time_count = sum(1 for a in articles if (a.get("update_time") or 0) > 0)
-            if start_time > 0 and valid_time_count > 0 and out_of_range_count >= valid_time_count:
+            if not used_cache_fallback and start_time > 0 and valid_time_count > 0 and out_of_range_count >= valid_time_count:
                 stop = True
                 with _download_lock:
                     _download_tasks[task_id]["stop_reason"] = "已到达所选时间范围之前的文章"
@@ -2295,7 +2384,8 @@ def _do_range_download(
             begin += page_size
             if not can_continue:
                 with _download_lock:
-                    _download_tasks[task_id]["stop_reason"] = "已扫描全部文章"
+                    if not _download_tasks[task_id].get("stop_reason"):
+                        _download_tasks[task_id]["stop_reason"] = "已扫描全部文章"
                 break
 
         save_json(DOWNLOAD_HISTORY_FILE, history)
@@ -2352,6 +2442,7 @@ def _do_collect_latest(task_id: str, targets: list, limit: int = 50, skip_existi
             collected_articles = []
             begin = 0
             page_size = min(20, max(10, limit))
+            last_list_error = ""
 
             while len(collected_articles) < limit:
                 with _download_lock:
@@ -2362,19 +2453,36 @@ def _do_collect_latest(task_id: str, targets: list, limit: int = 50, skip_existi
                         save_json(DOWNLOAD_HISTORY_FILE, history)
                         return
 
-                try:
-                    articles, total_count, can_continue = _fetch_articles_page(
-                        fakeid,
-                        begin,
-                        page_size,
-                        keyword="",
-                        account_name=account_name,
-                        allow_cover_fallback=False,
-                        wait_on_rate_limit=True,
-                    )
-                except Exception as e:
-                    logger.warning(f"[_do_collect_latest] 拉取【{account_name}】列表异常: {e}")
+                res = None
+                page_err = None
+                from backend.waterwall import is_waterwall_active
+                for page_att in range(2):
+                    try:
+                        res = _fetch_articles_page(
+                            fakeid,
+                            begin,
+                            page_size,
+                            keyword="",
+                            account_name=account_name,
+                            allow_cover_fallback=False,
+                            wait_on_rate_limit=True,
+                        )
+                        page_err = None
+                        break
+                    except PermissionError as e:
+                        page_err = e
+                        break
+                    except Exception as e:
+                        page_err = e
+                        if is_waterwall_active() or page_att >= 1:
+                            break
+                        time.sleep(random.uniform(1.5, 3.0))
+
+                if page_err is not None:
+                    last_list_error = str(page_err)
+                    logger.warning(f"[_do_collect_latest] 拉取【{account_name}】列表异常: {page_err}")
                     break
+                articles, total_count, can_continue = res[0], res[1], res[2]
 
                 if not articles:
                     break
@@ -2402,6 +2510,10 @@ def _do_collect_latest(task_id: str, targets: list, limit: int = 50, skip_existi
                 time.sleep(random.uniform(0.5, 0.9))
 
             # 遍历下载
+            if not collected_articles and last_list_error:
+                with _download_lock:
+                    task = _download_tasks.get(task_id, {})
+                    task["stop_reason"] = f"【{account_name}】列表拉取失败：{last_list_error}"
             for a_idx, article in enumerate(collected_articles):
                 with _download_lock:
                     task = _download_tasks.get(task_id, {})
@@ -2505,7 +2617,13 @@ def open_folder():
     path = Path(download_dir_str)
     
     if account:
-        path = path / account
+        base_resolved = path.resolve()
+        safe_path = path / _safe_account_dirname(account)
+        legacy_path = path / account
+        if not safe_path.exists() and legacy_path.exists() and legacy_path.resolve().is_relative_to(base_resolved):
+            path = legacy_path
+        else:
+            path = safe_path
     
     try:
         path.mkdir(parents=True, exist_ok=True)

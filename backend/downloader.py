@@ -25,7 +25,7 @@ from html.parser import HTMLParser
 from backend.config import (
     DEFAULT_HEADERS, get_proxies_dict, get_settings, report_proxy_status
 )
-from backend.media_output import SHANGHAI
+from backend.media_output import SHANGHAI, finalize_filename_component
 from backend.wechat_url import normalize_wechat_short_url, short_id_from_review_id
 from backend.avatar_cache import extract_account_avatar, extract_avatar_account_id
 from backend.request_profile import (
@@ -77,8 +77,9 @@ MPVIDEO_RE = re.compile(r'(?:https?:)?//mpvideo\.qpic\.cn/[^"\'\s<>]+?\.mp4(?:\?
 
 
 def sanitize(name: str, mx: int = 60) -> str:
-    """清理文件名"""
-    return re.sub(r'[\\/*?:"<>|]', "_", name.strip())[:mx].rstrip("_") or "article"
+    """清理文件名（移除非法/控制字符、NFC 规范化、UTF-8 字节上限保护 macOS、去首尾点号/空格及 Windows 保留名）"""
+    cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f\x7f]', "_", str(name or "").strip())
+    return finalize_filename_component(cleaned, max_chars=mx, max_bytes=180, fallback="article")
 
 
 def _valid_publish_timestamp(value) -> int:
@@ -109,12 +110,13 @@ def _format_publish_time(value, fmt: str = "%Y-%m-%d %H:%M") -> str:
 
 def _build_article_file_base(safe_title: str, publish_time, include_time: bool) -> str:
     """根据配置决定目录与文档基名：关闭保持原样，开启为 标题_YYYY-MM-DD_HHMM。"""
+    base = finalize_filename_component(safe_title, max_bytes=180, fallback="article")
     if not include_time:
-        return safe_title
+        return base
     stamp = _format_publish_time(publish_time, "%Y-%m-%d_%H%M")
     if stamp and re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{4}", stamp):
-        return f"{safe_title}_{stamp}"
-    return safe_title
+        return f"{base}_{stamp}"
+    return base
 
 
 class HTMLToMarkdownParser(HTMLParser):

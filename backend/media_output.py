@@ -76,13 +76,45 @@ def publication_stamp(value):
     return parsed.strftime("%Y%m%d%H%M%S") if parsed else "时间未知"
 
 
+WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def finalize_filename_component(
+    value: str,
+    *,
+    max_chars: int = 0,
+    max_bytes: int = 180,
+    fallback: str = "",
+    strip_chars: str = " ._",
+) -> str:
+    """跨平台路径名收口：NFC 规范化、字符/UTF-8 字节双截断、去首尾非法边界字符、防 Windows 保留名。"""
+    text = unicodedata.normalize("NFC", str(value or ""))
+    if max_chars > 0:
+        text = text[:max_chars]
+    lstrip_chars = strip_chars.replace("_", "")
+    text = text.rstrip(strip_chars).lstrip(lstrip_chars)
+    if max_bytes > 0:
+        encoded = text.encode("utf-8")
+        if len(encoded) > max_bytes:
+            text = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip(strip_chars).lstrip(lstrip_chars)
+    if not text:
+        return fallback
+    if text.split(".", 1)[0].rstrip(" ").upper() in WIN_RESERVED_NAMES:
+        return f"_{text}"
+    return text
+
+
 def clean_component(value, limit=72, fallback="未知博主"):
     value = unicodedata.normalize("NFKC", str(value or ""))
     value = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', " ", value)
     value = "".join(c for c in value if not unicodedata.category(c).startswith("C"))
     value = re.sub(r"\s+", " ", value).strip(" ._")
     value = value.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip(" ._")
-    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])", value or ""):
+    if value and value.split(".", 1)[0].rstrip(" ").upper() in WIN_RESERVED_NAMES:
         value = "_" + value
     return value or fallback
 
@@ -284,8 +316,8 @@ def finish_media(root, platform, identity, path, *, previous_path=None):
 
 
 def media_stem(identity, title, limit=220):
-    value = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", f"{identity}_{title}").strip(" .")
-    return value.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip(" .") or "media"
+    value = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "", f"{identity}_{title}")
+    return finalize_filename_component(value, max_bytes=limit, fallback="media")
 
 
 def media_text_enabled():

@@ -41,7 +41,7 @@ from backend.media_output import (
     clean_component,
     caption_keywords,
 )
-from backend.config import DATA_DIR, OUTPUT_DIR, get_settings, load_json, save_json
+from backend.config import DATA_DIR, OUTPUT_DIR, get_settings, load_json, save_json, save_settings
 from backend.runtime import launch_chromium
 
 channels_bp = Blueprint("channels", __name__, url_prefix="/api/channels")
@@ -1545,18 +1545,35 @@ def add_author_video(username):
 
 # ── Interceptor Proxy Admin Endpoints ──────────────────────────
 
+def _get_configured_proxy_mode() -> str:
+    raw = str(get_settings().get("channels_proxy_mode", "system") or "").strip().lower()
+    return "manual" if raw == "manual" else "system"
+
+
+def _effective_proxy_mode(manager) -> str:
+    cfg_mode = _get_configured_proxy_mode()
+    if getattr(manager, "running", False):
+        raw_mgr = getattr(manager, "proxy_mode", None)
+        if isinstance(raw_mgr, str) and raw_mgr in ("system", "manual"):
+            return raw_mgr
+    return cfg_mode
+
+
 @channels_bp.route("/proxy/status", methods=["GET"])
 def get_proxy_status():
     """获取代理服务运行状态与证书信任状态"""
     from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted
     manager = ProxyManager.get_instance()
     up_proxy = getattr(manager, "upstream_proxy", None)
+    cfg_mode = _get_configured_proxy_mode()
     payload = {
         "proxy_running": manager.running,
         "cert_installed": check_cert_trusted(),
         "proxy_port": manager.port,
         "cert_path": str(CA_CERT_PATH),
         "upstream_proxy": up_proxy if isinstance(up_proxy, str) else "",
+        "proxy_mode": _effective_proxy_mode(manager),
+        "configured_proxy_mode": cfg_mode,
     }
     cache_info = getattr(manager, "last_cache_cleanup", None)
     if isinstance(cache_info, dict):
@@ -1572,18 +1589,63 @@ def get_proxy_status():
     return jsonify(payload)
 
 
+@channels_bp.route("/proxy/mode", methods=["POST"])
+def set_proxy_mode():
+    """保存视频号代理模式（system=自动系统代理，manual=仅监听配合微信内置代理）"""
+    from backend.mitm_proxy import ProxyManager
+    data = request.get_json(silent=True) or {}
+    mode = str(data.get("mode", "")).strip().lower()
+    if mode not in ("system", "manual"):
+        return jsonify({"error": "不支持的代理模式，可选 system 或 manual"}), 400
+    settings = get_settings()
+    settings["channels_proxy_mode"] = mode
+    save_settings(settings)
+    manager = ProxyManager.get_instance()
+    running_mode = _effective_proxy_mode(manager) if manager.running else mode
+    restart_required = bool(manager.running and running_mode != mode)
+    return jsonify({
+        "success": True,
+        "proxy_mode": running_mode,
+        "configured_proxy_mode": mode,
+        "restart_required": restart_required,
+        "message": (
+            "代理模式已保存，请重启同步助手使新模式生效。"
+            if restart_required
+            else ("已切换为「微信内置代理」模式（不修改系统代理）" if mode == "manual" else "已切换为「系统代理」自动模式")
+        ),
+    })
+
+
 @channels_bp.route("/proxy/start", methods=["POST"])
 def start_proxy_server():
     """启动本地拦截代理服务"""
     from backend.mitm_proxy import CA_CERT_PATH, ProxyManager, check_cert_trusted, get_last_cert_install_error
     manager = ProxyManager.get_instance()
+    data = request.get_json(silent=True) or {}
+    req_mode = data.get("mode")
     try:
-        success = manager.start()
+        if isinstance(req_mode, str) and req_mode.strip().lower() in ("system", "manual"):
+            mode_to_use = req_mode.strip().lower()
+            success = manager.start(proxy_mode=mode_to_use)
+        else:
+            mode_to_use = _get_configured_proxy_mode()
+            success = manager.start()
         if success:
             cert_ok = check_cert_trusted()
+            raw_mgr_mode = getattr(manager, "proxy_mode", None)
+            active_mode = raw_mgr_mode if isinstance(raw_mgr_mode, str) and raw_mgr_mode in ("system", "manual") else mode_to_use
+            raw_port = getattr(manager, "port", 5202)
+            port_val = int(raw_port) if isinstance(raw_port, (int, float)) and not isinstance(raw_port, bool) else 5202
+            msg = (
+                f"同步代理服务已启动（微信内置代理模式，未修改系统代理），请在微信设置中配置 127.0.0.1:{port_val}"
+                if active_mode == "manual"
+                else "同步代理服务已成功启动，系统代理已设置"
+            )
             payload = {
-                "message": "同步代理服务已成功启动，系统代理已设置",
+                "message": msg,
                 "running": True,
+                "proxy_mode": active_mode,
+                "proxy_port": port_val,
                 "cert_installed": cert_ok,
                 "cert_path": str(CA_CERT_PATH),
                 "download_url": "/api/channels/proxy/download-cert",
@@ -1611,8 +1673,11 @@ def stop_proxy_server():
     """停止本地拦截代理服务"""
     from backend.mitm_proxy import ProxyManager
     manager = ProxyManager.get_instance()
+    raw_mgr_mode = getattr(manager, "proxy_mode", None)
+    was_manual = isinstance(raw_mgr_mode, str) and raw_mgr_mode == "manual"
     manager.stop()
-    return jsonify({"message": "同步代理服务已关闭，系统代理已还原", "running": False})
+    msg = "同步代理服务已关闭（未改动系统代理）" if was_manual else "同步代理服务已关闭，系统代理已还原"
+    return jsonify({"message": msg, "running": False, "proxy_mode": _get_configured_proxy_mode()})
 
 
 @channels_bp.route("/proxy/install-cert", methods=["POST"])
@@ -2405,9 +2470,15 @@ def inspect_channels_liteapp_config(radium_roots=None) -> dict:
             f"检测到微信已启用视频号 LiteApp 灰度渲染（{enabled_count} 份生效配置中 handleFinder=true），"
             "页面流量将绕过代理导致无法注入下载/同步按钮。请先彻底退出微信，再点击「关闭 LiteApp 灰度」。"
         )
-    elif active_files:
+    elif active_files and all(f.get("handle_finder") is False for f in active_files):
         status = "disabled"
         message = "视频号 LiteApp 灰度渲染已关闭（handleFinder=false），可正常使用网页注入。"
+    elif active_files:
+        status = "unknown"
+        message = (
+            "检测到微信 engineConfig.json，但未显式设置布尔值 featureSwitch.handleFinder；"
+            "无法确认 Web 兼容模式已生效。如打开视频号后仍无同步/下载按钮，请彻底退出微信后点击「关闭 LiteApp 灰度」。"
+        )
     elif tcc_blocked:
         status = "tcc_blocked"
         message = (
@@ -2457,6 +2528,12 @@ def patch_channels_liteapp_config(radium_roots=None, only_if_enabled: bool = Fal
                 targets.append(item)
 
     if not targets:
+        if status == "unknown":
+            return {
+                **info,
+                "patched": 0,
+                "backup_files": [],
+            }
         return {
             **info,
             "status": "already_disabled",
@@ -3529,6 +3606,8 @@ def get_channels_diagnostics():
     payload = {
         "proxy_running": manager.running,
         "proxy_port": manager.port,
+        "proxy_mode": _effective_proxy_mode(manager),
+        "configured_proxy_mode": _get_configured_proxy_mode(),
         "upstream_proxy": up_proxy if isinstance(up_proxy, str) else "",
         "cert_installed": check_cert_trusted(),
         "cert_path": str(CA_CERT_PATH),
